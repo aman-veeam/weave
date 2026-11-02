@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local data and secrets never belong in git (WEAVE keeps data in C:\weave-data, keys in %LOCALAPPDATA%\weave-keys)
+.env
+*.db
+*.key
+*.pem
+weave-data/
+graphify-out/
