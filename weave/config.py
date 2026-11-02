@@ -1,0 +1,54 @@
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent  # project folder: holds policy.toml, cells.toml, demo/
+# Kept outside OneDrive on purpose so specs, code and traces are not synced to the cloud by accident.
+DATA = Path(os.environ.get("WEAVE_HOME") or (r"C:\weave-data" if os.name == "nt" else Path.home() / ".weave"))
+DB_FILE = DATA / "weave.db"          # control plane: changes, audit chain, traces, decisions, code graph
+WORKTREES = DATA / "worktrees"       # one git worktree per change, never the developer's checkout
+REPOS = DATA / "repos"               # demo repos created by `python -m weave demo-init`
+# Audit HMAC key and head anchor live OUTSIDE the data folder, so a copy or edit of the database cannot forge them.
+KEYS = Path(os.environ.get("WEAVE_KEYS") or (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "weave-keys"))
+POLICY_FILE = Path(os.environ.get("WEAVE_POLICY") or ROOT / "policy.toml")
+CELLS_FILE = Path(os.environ.get("WEAVE_CELLS") or ROOT / "cells.toml")
+
+# Knowledge service (design-doc RAG, formerly AIfluence)
+KNOWLEDGE = DATA / "knowledge"
+BLOBS = KNOWLEDGE / "blobs"
+VECTORS = KNOWLEDGE / "vectors"
+MODELS = KNOWLEDGE / "models"
+KB_DB_FILE = KNOWLEDGE / "knowledge.db"
+
+MAX_UPLOAD = 10 * 1024 * 1024
+MAX_UNZIPPED = 50 * 1024 * 1024
+MAX_ZIP_ENTRIES = 2000
+PDF_MAX_PAGES = 300
+PDF_MAX_CHARS = 3_000_000
+PDF_TIMEOUT_S = 90
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+CHUNK_TOKENS = 256  # tuned: finds facts buried in long sections better than 384/512 (4/4 vs 3/4 needles)
+CHUNK_OVERLAP = 32
+RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-12-v2"
+POOL = 12  # candidates per retriever before re-ranking; 8 to 40 made no difference in tests
+# Re-ranker scores below this mean "the docs do not cover this". Measured on 47 answerable questions (lowest hit
+# -4.1) and 14 unanswerable ones (6 clearly off-topic scored -10 or lower; same-domain ones scored -3.5 to 5.3 and
+# cannot be separated by score alone). Tied to RERANK_MODEL, so re-measure if the model changes.
+MIN_SCORE = float(os.environ.get("WEAVE_MIN_SCORE", "-6"))
+STRONG_SCORE = 2.0  # shown to the agent as "strong"; below it the agent is told to verify the passage
+
+# AI gateway. Backend "claude-cli" runs `claude -p` with every tool disabled (uses the developer's Claude Code
+# login, no API key); "anthropic" uses the SDK (ANTHROPIC_API_KEY or an `ant auth login` profile).
+BACKEND = os.environ.get("WEAVE_BACKEND") or ("anthropic" if os.environ.get("ANTHROPIC_API_KEY") else "claude-cli")
+MODEL_TIERS = {"small": "claude-haiku-5-5", "default": "claude-sonnet-5-5", "high": "claude-opus-5-5"}
+PRICES = {  # USD per million tokens (input, output), list price Oct 2026
+    "claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0)}
+MODEL_TIMEOUT_S = 600
+MAX_REVIEW_ROUNDS = 3       # review loop: after this many rounds the change escalates to a human
+AGENT_MAX_STEPS = 30        # model turns per agent task
+CHECK_TIMEOUT_S = 300
+TOOL_OUTPUT_CHARS = 12000   # tool results are cut to this before going back to the model
+
+# Local-only after install: no model download and no telemetry, except via `fetch-models`.
+if not os.environ.get("WEAVE_ALLOW_DOWNLOAD"):
+    os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ.update({"HF_HUB_DISABLE_TELEMETRY": "1", "DO_NOT_TRACK": "1", "ANONYMIZED_TELEMETRY": "False"})

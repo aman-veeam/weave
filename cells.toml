@@ -1,0 +1,30 @@
+# One cell per workload x platform. Each cell owns its repo, write scopes, checks and autonomy limit.
+# repo: absolute path, path relative to this file, or "@data/..." for a path inside WEAVE_HOME.
+# checks: deterministic, run before any LLM review. "{python}" is the Python running WEAVE.
+
+[cells.k8s-linux]
+workload = "Kubernetes"
+platform = "Linux agent"
+repo = "@data/repos/k8s-restore"
+base_branch = "main"
+max_level = 3
+public_api = ["src/restore/api.py"]              # a change here raises the risk class
+security_sensitive = ["**/auth/**", "**/crypto/**"]
+checks = [["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]]
+test_command = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+env = { PYTHONPATH = "src" }       # extra environment for checks and tests (nothing else is inherited)
+# Where agent-written code runs. "docker": throwaway container, no network, only the worktree mounted read-only
+# (build once: docker build -t weave-sandbox:py312 sandbox/). "local": a subprocess as you, NOT isolated.
+sandbox = "docker"
+sandbox_image = "weave-sandbox:py312"
+
+[cells.k8s-linux.scope]   # where each agent may write, inside this cell's repo
+development = ["src/**"]
+test = ["tests/**"]
+
+# Add more cells the same way, e.g.:
+# [cells.vmware-windows]
+# workload = "VMware"
+# platform = "Windows server"
+# repo = "C:/src/vmware-plugin"
+# ...
