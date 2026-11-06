@@ -1,0 +1,180 @@
+# WEAVE: Workload Engineering with AI-Validated Execution (hackathon build)
+
+Developers: read [PLAN.md](PLAN.md) first. It explains every component, why it was built that way, what is done and what is missing.
+
+A governed, per-workload AI orchestration layer. An engineer writes a change spec. WEAVE turns it into a
+reviewed, tested, policy-checked pull request. Humans approve at every gate, and every AI decision is audited.
+
+```
+spec (.md/.docx/.pdf/.txt or pasted Jira/Confluence text)
+  -> Spec Analyst (quarantined, no tools) -> Change Intent Spec ......... G1: engineer signs (frozen, hashed)
+  -> Planner -> task DAG + interface contracts .......................... G2: engineer approves plan
+  -> Development || Test (parallel, own git worktree, write scopes)
+  -> deterministic checks (tests, secret scan, write scope, dependency files) - fail fast, no LLM tokens
+  -> Code Review || Requirements Validator (traceability matrix, verdict per requirement)
+       blocking finding -> back to Development (max 3 rounds) -> else escalate to a human
+  -> G3: human approves -> merge with WEAVE-Change / WEAVE-CIS / Approved-by trailers -> code graph rebuilt
+```
+
+Low-risk changes take the fast lane: G1 and G2 become one approval.
+
+## Run the demo
+
+```powershell
+uv sync
+docker build -t weave-sandbox:py312 sandbox/   # once: the container that runs agent-written code (checks, tests)
+uv run python -m weave demo-init       # demo Kubernetes repo in C:\weave-data\repos\k8s-restore + code graph
+uv run python -m weave web             # open the printed URL once (single use; it sets your session cookie)
+```
+
+In the console, upload `demo/specs/pvc-single-restore.md` (the design doc's example: restore one PVC by snapshot
+ID). Then follow the gates, and watch `/live` while agents work. To demo the guardrails, upload
+`demo/specs/injected-spec.md`. It contains a prompt-injection attempt, which the input guardrail and the quarantined
+extractor both flag on the G1 page. (It still classes as high risk: `restore_all` is called by the public REST v1
+file, so no fast lane.)
+
+Model backend (picked automatically, override with `WEAVE_BACKEND`):
+- `claude-cli`: runs `claude -p` with **all tools disabled** in an empty temp directory, so it uses your
+  Claude Code login and needs no API key. Default when `ANTHROPIC_API_KEY` is unset.
+- `anthropic`: the Anthropic SDK (`ANTHROPIC_API_KEY` or an `ant auth login` profile), with refusal fallback.
+
+Tiers (from the design doc): small `claude-haiku-5-5`, default `claude-sonnet-5-5`, high `claude-opus-5-5`
+(planning for critical-risk changes).
+
+Tests (no model calls; a scripted model drives changes through every gate):
+
+```powershell
+uv run python -m pytest tests -q
+```
+
+- `test_e2e.py`: a full change through G1, G2 and G3 with a review loop, a policy denial, a merge, CDC and broadcast.
+- `test_adversarial.py`: attacks on WEAVE itself: console auth, CSRF and XSS, about 30 path-bypass variants,
+  symlinks, hostile model output, secret leaks, budget, pause and kill, double gates, concurrent changes.
+- `test_regressions.py`: one test per issue found in the independent security and correctness reviews,
+  including a hostile test file that tries to escape the Docker sandbox.
+
+Maintenance: `python -m weave verify` (audit chain plus doc histories), `python -m weave prune --days 30`
+(events, traces and overlay graphs of finished changes; the audit chain is never pruned).
+
+## Map to the design doc
+
+| Design doc | Where |
+|---|---|
+| Intake, CIS, sentence anchors, grounding, blast radius, risk class | `weave/cell/intake.py` |
+| Policy engine (deny by default, autonomy L0-L5, write scope, data class, kill switch) | `policy.toml`, `weave/control/policy.py` |
+| AI gateway (budget, pause/kill, secret redaction in and out, injection flags, tiers, traces) | `weave/control/gateway.py` |
+| Tamper-evident audit (hash chain, every tool call logged *before* it runs) | `weave/control/audit.py`, `/audit` |
+| Cells (workload x platform: repo, scopes, checks, max autonomy) | `cells.toml`, `weave/cell/cells.py` |
+| Orchestrator + Planner, gates G1-G3, review loop, escalation, retry | `weave/cell/orchestrator.py` |
+| Agents: Spec Analyst, Planner, Development, Test, Code Review, Validator | `weave/cell/agents.py` |
+| Shared decision log + broadcast conflict check, contract-first planning | `weave/cell/decisions.py` |
+| Workspace isolation (git worktree per change), sandboxed checks, write leases | `weave/cell/workspace.py`, `agents.py` |
+| Knowledge: AST code graph (commit-pinned) | `weave/knowledge/codegraph.py`, `/graph` |
+| Knowledge: hybrid RAG over design docs (BM25 + vectors + rerank, git-style history) | `weave/knowledge/*` (former AIfluence), `/kb` |
+| MCP for developers (read-only: design search, code graph) | `weave/mcp_server.py` (`python -m weave mcp`) |
+| Admin console: live view, pause/resume/kill, global kill switch, traces, policy view | `weave/console.py` |
+| Live agents (model, level, step, tokens, current action), run timelines, CDC stream | `weave/live_pages.py`, `/live`, `/run/<id>` |
+| Event bus / CDC of every agent action, `kg.node.changed` | `weave/control/bus.py`, `/api/events` |
+| Broadcast agent: subscriptions, context refresh + ack, rules + Haiku conflict judge | `weave/cell/broadcast.py`, `decisions.py` |
+| Branch overlay graph per change, graph watcher on main | `codegraph.build_overlay`, `orchestrator.watch_knowledge` |
+
+## Where the human is
+
+Agents can only *stop* at a gate. Only a human, clicking in the console, can pass it:
+
+| Gate | You decide | Agents cannot |
+|---|---|---|
+| G1 sign the spec | Sign the CIS (freezes scope), lower the autonomy ceiling, or answer questions and redraft | start planning or building |
+| G2 approve the plan | Approve the task DAG and contracts, or send it back with feedback | write code |
+| G3 approve the PR | Approve and merge, or request changes (goes back to Development) | merge |
+| Escalation | Retry, request changes, or reject when agents stop (3 failed rounds, budget, errors) | continue on their own |
+| Any time | Pause, kill, retry one change; global kill switch | override any of these |
+
+The console shows this everywhere. The header always counts what is waiting for you, the dashboard starts with
+"Waiting for you", each change has a highlighted "YOUR DECISION" panel and a "Human decisions" record, and the
+audit trail marks every line as HUMAN, AGENT or SYSTEM (filter: "Human decisions").
+
+## How it works
+
+**Models.** Frontier tier `claude-sonnet-5-5` (all LLM agents), high tier `claude-opus-5-5` (planning for critical
+risk), small tier `claude-haiku-5-5` (the Broadcast conflict judge). There is no self-hosted SLM in v1, which matches
+the design doc's pilot: the small-model tier is Haiku and self-hosted Qwen comes in Phase 3. Design-doc search uses
+local `bge-small-en-v1.5` embeddings plus a `ms-marco-MiniLM-L-12` cross-encoder (fastembed, offline).
+
+**Knowledge graph.** `weave/knowledge/codegraph.py`: nodes (file, module, class, function, method, test) and edges
+(defines, imports, calls, tested_by, module_of), each stamped with a commit SHA and a content signature. It is kept
+current in three ways. A watcher rebuilds when main moves (every 15 s). A rebuild runs on every G3 merge. A
+per-change overlay graph is rebuilt from the worktree after every agent write. Each rebuild diffs signatures and
+publishes `kg.node.changed` (added/modified/removed nodes plus the files of 1-hop callers) on the event bus.
+
+**CDC.** Every audited action is also published to the event bus (`weave/control/bus.py`, `events` table):
+agent.spawn/finish, tool.call, policy.deny, model.call, decision.*, kg.node.changed, broadcast.*, gate.*,
+change.status. Read it at `/live` or by cursor at `/api/events?after=<seq>&topic=<prefix>&change=<id>`.
+
+**Broadcast agent** (`weave/cell/broadcast.py`). Every agent run subscribes to its task files and every file it
+reads or writes. On `decision.committed` or `kg.node.changed`, matching runs get an inbox notice. The runtime
+prepends it as a CONTEXT REFRESH before the run's next model call and logs `broadcast.ack` after the reply.
+Decision conflicts: rules first (same type plus overlapping scope); only then a Haiku judge decides. It fails
+closed, and a rejected proposal goes to a human.
+
+**Requirements Validator.** The deterministic part is the traceability matrix (requirement -> changed code files
+from plan and handoffs, and tests that name the requirement id), check results, and files outside the CIS impact
+set. The LLM part is a verdict per requirement (met/partial/not_met/unverifiable) with evidence. A must-have that
+is not met, or that has no test, blocks G3. Verdicts are never cached.
+
+**Guardrails.** Input: secrets redacted before any model call (AWS, GitHub, Slack, private keys, credential-like
+values) and injection patterns flagged; the spec goes to a quarantined extractor with no tools, wrapped as
+untrusted data; every CIS field must cite a real sentence id or it is marked untraced. Tool results are wrapped
+as untrusted data. Output: secrets redacted from completions, JSON schema checked with a feedback retry (max 3),
+and the finish report must carry required keys. Actions: the policy engine decides every tool call.
+
+**Deterministic checks** (`step_checking`). The cell's check commands (pytest for the demo) run in the worktree
+with a stripped environment, then a secret scan of added lines, a write-scope check of every changed file, a
+dependency-file block, and an empty-change check. Any failure goes straight back to Development with the output,
+and no LLM review tokens are spent.
+
+**AI gateway** (`weave/control/gateway.py`). One `call()` for every model call: kill/pause wait, budget check,
+redaction, tier routing, backend call, output redaction, then a trace row (full prompt and completion) plus a
+`model.call` audit event (prompt SHA-256, tokens, cost, guardrail verdicts, run id).
+
+**Audit and review.** `/audit` shows the hash-chained log and verifies the whole chain on every load; `python -m
+weave verify` does the same from the CLI. Per change: the run ledger (handoffs, reviews, checks, gates), the diff,
+"Who wrote which file" (each write linked to its agent run), each run's timeline at `/run/<id>` with trace links,
+and `/trace/<id>` for the exact system prompt, messages and completion.
+
+## What is simplified for the hackathon (and the production swap)
+
+- OPA/Rego -> Python rules over `policy.toml` (same shape: rule ids, deny by default).
+- Temporal -> persisted state machine in SQLite. Steps resume after a restart.
+- NATS JetStream -> SQLite `events` table with in-process listeners. A2A between cells is not built (one cell).
+- tree-sitter + language servers -> Python `ast` plus regex declarations for Go/TS/JS/Vue.
+- pgvector/Postgres, Neo4j -> SQLite + LlamaIndex local store.
+- Not built yet: semantic cache, Security Audit agent (only secret scan + dependency-file block), mutation
+  testing, Knowledge Curator / self-learning loop, Jira/Confluence connectors (paste the text instead), SSO.
+
+## Hardening (from independent security and correctness reviews)
+
+- **Agent-written code runs in Docker** (`sandbox = "docker"` per cell): no network, the worktree mounted
+  read-only, read-only root, all capabilities dropped, an unprivileged user, and CPU/memory/process limits.
+  Without Docker the check fails closed. `sandbox = "local"` exists for development only.
+- **Paths:** Windows aliasing is rejected (case, trailing dots and spaces, `:` streams, 8.3 short names, device
+  names, `..`, absolute and UNC paths), as are symlinks and junctions. Deny and restricted files are also
+  hidden from search, listings and graph lookups.
+- **Audit:** a hash chain, plus an HMAC per event with a key outside the data folder, plus a head anchor, so
+  edits, truncation and a full rewrite are all detected (key directory: `WEAVE_KEYS`, default
+  `%LOCALAPPDATA%\weave-keys`).
+- **Model output** is normalised at the boundary (`weave/cell/schema.py`). Agent-authored text passed to other
+  agents is wrapped as untrusted data, and envelope tags and chat-turn markers cannot be forged.
+- **Gates** are serialised. A G3 merge conflict aborts cleanly. A restart does not re-run finished agent tasks.
+  A retry keeps the reason it stopped.
+- **Console:** single-use login link, host allowlist, CSRF on every POST, a strict CSP with no JavaScript, and
+  every value escaped. Design-doc approvals and quarantines are audited.
+
+## Known risks
+
+- A process running as your OS user can still read the audit key and the database. Production should write the
+  chain to WORM storage (for example S3 Object Lock) and run WEAVE as its own service account.
+- The Docker sandbox shares the host kernel. For hostile code at scale, use gVisor/Kata or a separate VM.
+- Single user, localhost only: the approver is the OS user. The console has token login, CSRF, a strict CSP and
+  no JavaScript.
+- Code goes to the model provider configured above, so check it is approved for your repo.

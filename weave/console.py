@@ -1,0 +1,568 @@
+"""WEAVE console pages: changes, human gates, admin controls, audit, traces, policy, code graph."""
+import json
+import re
+import time
+from pathlib import Path
+
+from fastapi import File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
+
+from . import config, db, narrate
+from .cell import cells, decisions, orchestrator, workspace
+from .control import audit, policy
+from .knowledge import codegraph, parse
+from .web import _badge, _csrf, _error, _mac, _page, _post, _when, app, e
+from . import live_pages  # noqa: E402
+
+CID = re.compile(r"^\d{6}-[0-9a-f]{6}$")
+TID = re.compile(r"^[0-9a-f]{16}$")
+FLOW = [("intake", "Spec Analyst"), ("await_g1", "G1 sign CIS"), ("planning", "Planner"), ("await_g2", "G2 plan"),
+        ("building", "Dev + Test"), ("checking", "Checks"), ("reviewing", "Review + Validator"), ("await_g3", "G3 PR"),
+        ("merged", "Merged")]
+STATUS_CLS = {"merged": "ok", "approved": "ok", "await_g1": "warn", "await_g2": "warn", "await_g3": "warn",
+              "escalated": "bad", "failed": "bad", "killed": "bad", "rejected": "bad"}
+
+
+def _change(cid: str) -> dict:
+    ch = orchestrator.get(cid) if CID.match(cid) else None
+    if not ch:
+        raise HTTPException(404, "Unknown change")
+    return ch
+
+
+def _src(item: dict, sentences: dict) -> str:
+    chips = "".join(f'<span class="badge" title="{e(sentences.get(s, ""))}">{e(s)}</span>' for s in item.get("source", []))
+    return chips + (_badge("untraced", "bad") if item.get("untraced") else "")
+
+
+def _money(v: float) -> str:
+    return f"${v:.3f}"
+
+
+# ---- dashboard -----------------------------------------------------------------------------------------------
+
+STATUS_LABEL = {"intake": "Spec Analyst is reading the spec", "await_g1": "Waiting for you: sign the spec (G1)",
+                "planning": "Planner is drafting the plan", "await_g2": "Waiting for you: approve the plan (G2)",
+                "building": "Development + Test are working", "checking": "Running deterministic checks",
+                "reviewing": "Code Review + Validator are reviewing", "await_g3": "Waiting for you: approve the PR (G3)",
+                "escalated": "Needs you: agents stopped", "merged": "Merged", "approved": "Approved (merge by hand)",
+                "rejected": "Rejected", "failed": "Failed", "killed": "Killed"}
+YOU_NEED = {"await_g1": ("Sign the Change Intent Spec", "Check the requirements, answer open questions, then sign. "
+                                                         "Nothing is built before you do."),
+            "await_g2": ("Approve the plan", "Check the task list and interface contracts, then approve or send it back."),
+            "await_g3": ("Approve the pull request", "Check the diff, test results, traceability and review findings. "
+                                                     "Approving merges it."),
+            "escalated": ("Decide what happens next", "The agents stopped and need a human: retry, request changes or reject.")}
+
+
+def status_badge(st: str) -> str:
+    cls = "human" if st in YOU_NEED else STATUS_CLS.get(st, "info" if st in orchestrator.RUNNING else "")
+    return _badge(STATUS_LABEL.get(st, st), cls)
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard():
+    kill_on = db.setting("kill_all") == "1"
+    intact, n, why = audit.verify()
+    rows, running, waiting = [], False, []
+    for ch in db.rows("SELECT * FROM changes ORDER BY created DESC LIMIT 100"):
+        running |= ch["status"] in orchestrator.RUNNING
+        if ch["status"] in YOU_NEED:
+            waiting.append(ch)
+        flags = (_badge("paused", "warn") if ch["paused"] else "") + (_badge("killed", "bad") if ch["killed"] else "")
+        rows.append(f'<tr><td><a href="/change/{ch["id"]}"><b>{e(ch["title"])}</b></a><br><span class="muted">{ch["id"]} · '
+                    f'{e(ch["sponsor"])} · {_when(ch["created"])}</span></td><td class="small">{e(ch["cell"] or "routing")}</td>'
+                    f'<td>{status_badge(ch["status"])}{flags}</td>'
+                    f'<td>{_badge(ch["risk"] or "-", "bad" if ch["risk"] in ("high", "critical") else "")}<br><span class="muted">autonomy L{ch["ceiling"]}</span></td>'
+                    f'<td>{ch["round"] + 1 if ch["worktree"] else "-"}</td>'
+                    f'<td>{_money(ch["spent"])}<br><span class="muted">of {_money(ch["budget"])}</span></td></tr>')
+    you = "".join(
+        f'<tr><td><a href="/change/{ch["id"]}"><b>{e(ch["title"])}</b></a><br><span class="muted">{ch["id"]} · waiting since '
+        f'{_when(ch["updated"])}</span></td><td><b>{e(YOU_NEED[ch["status"]][0])}</b><br><span class="small muted">'
+        f'{e(YOU_NEED[ch["status"]][1])}</span></td><td><a class="btn primary" href="/change/{ch["id"]}">Review and decide</a></td></tr>'
+        for ch in waiting)
+    you_card = (f'<div class="card you" id="you"><h3>Waiting for you ({len(waiting)})</h3><table>{you}</table></div>' if waiting else
+                '<div class="card" id="you"><h3>Waiting for you</h3><p class="empty">Nothing needs a human decision right now. '
+                'Agents never pass a gate on their own: G1, G2 and G3 always wait here for you.</p></div>')
+    agg = db.one("SELECT COUNT(*) n, SUM(status='merged') merged, COALESCE(SUM(spent),0) spent FROM changes")
+    live = db.one("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]
+    blocked = db.one("SELECT COUNT(*) n FROM audit WHERE kind='policy.deny' AND ts>?", (time.time() - 86400,))["n"]
+    stats = (f'<div class="stats"><div class="stat"><b>{len(waiting)}</b><span>waiting for you</span></div>'
+             f'<div class="stat"><b><a href="/live">{live}</a></b><span>agents running now</span></div>'
+             f'<div class="stat"><b>{agg["n"]}</b><span>changes ({agg["merged"] or 0} merged)</span></div>'
+             f'<div class="stat"><b><a href="/audit?cat=blocked">{blocked}</a></b><span>actions blocked by policy (24h)</span></div>'
+             f'<div class="stat"><b>{_money(agg["spent"])}</b><span>model spend, all changes</span></div></div>')
+    banner = ""
+    if kill_on:
+        banner += '<div class="banner bad"><b>Global kill switch is ON.</b> No agent can call a model or a tool.</div>'
+    if not intact:
+        banner += f'<div class="banner bad">Audit chain BROKEN after {n} events: {e(why)}. Someone edited the audit store.</div>'
+    opts = "".join(f'<option value="{e(cid)}">{e(cid)}: {e(c["workload"])} / {e(c["platform"])}</option>'
+                   for cid, c in cells.all_cells().items())
+    form = (f'<div class="card"><h3>New change from a spec</h3><form method="post" action="/change/new" enctype="multipart/form-data">'
+            f'<input type="hidden" name="csrf" value="{_mac("csrf")}">'
+            f'<p><input type="file" name="file" accept=".md,.docx,.pdf,.txt"> <span class="muted">.md, .docx, .pdf or .txt, '
+            f'or paste the spec below</span></p><p><textarea name="text" placeholder="Paste a spec, or a Jira/Confluence export"></textarea></p>'
+            f'<p><label>Title <input type="text" name="title" maxlength="120" placeholder="optional"></label></p>'
+            f'<p><label>Cell <select name="cell"><option value="">auto (match the workload named in the spec)</option>{opts}</select></label> '
+            f'<button class="primary">Submit to Spec Analyst</button></p></form></div>')
+    admin = (f'<div class="card"><h3>Control plane</h3><table class="kv"><tr><td>Model backend</td><td>{e(config.BACKEND)} '
+             f'<span class="muted">(tiers: {e(", ".join(f"{k}={v}" for k, v in config.MODEL_TIERS.items()))})</span></td></tr>'
+             f'<tr><td>Agents</td><td><a href="/live">{db.one("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]} running now</a></td></tr>'
+             f'<tr><td>Policy</td><td><a href="/policy">version {e(policy.rules().get("version", "?"))}</a></td></tr>'
+             f'<tr><td>Audit chain</td><td>{_badge("intact", "ok") if intact else _badge("BROKEN", "bad")} {n} events · '
+             f'<a href="/audit">view</a></td></tr><tr><td>Kill switch</td><td>'
+             + (_post("/admin/kill-all/off", "Release global kill switch", "primary") if kill_on else
+                _post("/admin/kill-all/on", "Kill all agents now", "danger")) + "</td></tr></table></div>")
+    table = (f'<div class="card"><h3>All changes</h3><table><tr><th>Change</th><th>Cell</th><th>Where it is</th><th>Risk</th>'
+             f'<th>Round</th><th>Cost</th></tr>{"".join(rows) or "<tr><td colspan=6 class=empty>No changes yet. Submit a spec above.</td></tr>"}</table></div>')
+    return _page("Changes", banner + stats + you_card + f'<div class="cols">{form}{admin}</div>' + table, refresh=5 if running else 0)
+
+
+@app.post("/change/new")
+async def new_change(csrf: str = Form(...), text: str = Form(""), title: str = Form(""), cell: str = Form(""),
+                     file: UploadFile | None = File(None)):
+    _csrf(csrf)
+    data, name = b"", ""
+    if file is not None and file.filename:
+        data = await file.read(config.MAX_UPLOAD + 1)
+        name = file.filename
+    if len(data) > config.MAX_UPLOAD:
+        return _error("File is too large", 413)
+    if not data:
+        data, name = text.encode("utf-8"), (title.strip() or "pasted-spec") + ".txt"
+    if not data.strip():
+        return _error("Upload a spec file or paste the spec text")
+    try:
+        cid = await run_in_threadpool(orchestrator.submit, name, data, cell, title.strip())
+    except (parse.Rejected, orchestrator.GateError) as ex:
+        return _error(str(ex))
+    return RedirectResponse(f"/change/{cid}", 303)
+
+
+# ---- change page ---------------------------------------------------------------------------------------------
+
+def _steps(ch) -> str:
+    order = [s for s, _ in FLOW]
+    cur = ch["status"]
+    idx = order.index(cur) if cur in order else -1
+    if cur in ("approved",):
+        idx = order.index("await_g3") + 1
+    out = []
+    for i, (s, label) in enumerate(FLOW):
+        cls = "now" if s == cur else "done" if i < idx else ""
+        out.append(f'<span class="step {cls}{" gate" if s.startswith("await") else ""}">{e(label)}</span>')
+    if idx < 0:
+        out.append(_badge(cur, STATUS_CLS.get(cur, "")))
+    return f'<div class="steps">{"".join(out)}</div>'
+
+
+def _cis_html(ch) -> str:
+    c, s = ch["cis"], ch["cis"].get("sentences", {})
+    if not c.get("requirements"):
+        return '<p class="muted">The Spec Analyst has not drafted the CIS yet.</p>'
+    reqs = "".join(f'<tr><td><b>{e(r["id"])}</b>{" " + _badge("must") if r.get("must", True) else ""}</td><td>{e(r["text"])}</td>'
+                   f'<td>{_src(r, s)}</td></tr>' for r in c["requirements"])
+    acc = "".join(f'<tr><td>{e(str(a.get("requirement")))}</td><td><b>Given</b> {e(str(a.get("given")))} <b>When</b> '
+                  f'{e(str(a.get("when")))} <b>Then</b> {e(str(a.get("then")))}</td><td>{_src(a, s)}</td></tr>' for a in c["acceptance"])
+    lst = lambda xs: "".join(f"<li>{e(x['text'])} {_src(x, s)}</li>" for x in xs) or "<li class=muted>none</li>"
+    imp = c.get("impact", {})
+    ents = "".join(f"<li>{e(k)} &rarr; <code>{e(', '.join(v))}</code></li>" for k, v in c.get("resolved_entities", {}).items())
+    designs = "".join(f'<li><b>{e(d["title"])} &gt; {e(d["section"])}</b> v{d["version"]}<br><span class="muted">{e(d["text"][:300])}</span></li>'
+                      for d in c.get("designs", []))
+    warn = "".join(f'<div class="banner bad">{e(w)}</div>' for w in c.get("warnings", []))
+    qs = "".join(f"<li>{e(q)}</li>" for q in c.get("questions", []))
+    return (f'{warn}<table class="kv"><tr><td>Feature</td><td>{e(str(c.get("feature")))}</td></tr>'
+            f'<tr><td>Workload / platform</td><td>{e(str(c.get("workload")))} / {e(str(c.get("platform")))}</td></tr>'
+            f'<tr><td>Change type</td><td>{e(str(c.get("change_type")))}</td></tr>'
+            f'<tr><td>Risk class</td><td>{_badge(ch["risk"], "bad" if ch["risk"] in ("high", "critical") else "warn")} '
+            f'{e("; ".join(c.get("risk_reasons", [])))}</td></tr>'
+            f'<tr><td>Autonomy ceiling</td><td>L{ch["ceiling"]} · budget {_money(ch["budget"])}</td></tr>'
+            f'<tr><td>Source</td><td>{e(ch["spec_name"])} <span class="muted">sha256 {ch["spec_hash"][:16]} · '
+            f'graph @ {e(c.get("source_sha", "")[:10])}</span></td></tr>'
+            + (f'<tr><td>Signed</td><td>{e(c.get("approved_by", ""))} · CIS sha256 {ch["cis_hash"][:16]}</td></tr>' if ch["cis_hash"] else "")
+            + f'</table><h4>Requirements</h4><table>{reqs}</table><h4>Acceptance criteria</h4><table>{acc}</table>'
+            f'<div class="cols"><div><h4>Constraints</h4><ul>{lst(c["constraints"])}</ul></div>'
+            f'<div><h4>Out of scope</h4><ul>{lst(c["out_of_scope"])}</ul></div></div>'
+            f'<h4>Grounding and blast radius</h4><ul>{ents or "<li class=muted>no entities resolved</li>"}</ul>'
+            f'<p class="small">Files: {e(", ".join(imp.get("files", [])) or "-")}<br>Callers: {e(", ".join(imp.get("callers", [])) or "-")}'
+            f'<br>Tests: {e(", ".join(imp.get("tests", [])) or "-")}</p>'
+            + (f"<h4>Open questions</h4><ul>{qs}</ul>" if qs else "")
+            + (f"<h4>Related design docs</h4><ul>{designs}</ul>" if designs else ""))
+
+
+def _plan_html(ch) -> str:
+    p = ch["plan"]
+    if not p.get("tasks"):
+        return '<p class="muted">No plan yet.</p>'
+    rows = "".join(f'<tr><td>{e(t["id"])}</td><td>{_badge(t["agent"])}</td><td>{e(str(t.get("title")))}</td>'
+                   f'<td class="small">{e(", ".join(t.get("files", [])))}</td><td>{e(", ".join(t.get("requirements", [])))}</td>'
+                   f'<td>{e(", ".join(map(str, t.get("depends_on", []))))}</td></tr>' for t in p["tasks"])
+    cons = "".join(f'<li><code>{e(str(c.get("signature")))}</code><br><span class="muted">{e(str(c.get("semantics")))}</span></li>'
+                   for c in p.get("contracts", []))
+    warn = ""
+    if p.get("uncovered"):
+        warn += f'<div class="banner bad">Requirements with no task: {e(", ".join(p["uncovered"]))}</div>'
+    if p.get("out_of_scope_files"):
+        warn += f'<div class="banner warn">Planned files outside the agent write scope (writes will be denied): {e(", ".join(p["out_of_scope_files"]))}</div>'
+    level = {a: policy.effective_level(a, ch, cells.get(ch["cell"])) for a in ("development", "test", "review", "validator")}
+    return (f'{warn}<table><tr><th>Task</th><th>Agent</th><th>Title</th><th>Files</th><th>Reqs</th><th>After</th></tr>{rows}</table>'
+            f'<h4>Interface contracts</h4><ul>{cons or "<li class=muted>none</li>"}</ul>'
+            f'<h4>Design notes</h4><p>{e(str(p.get("design_notes", "")))}</p>'
+            f'<h4>Risks</h4><ul>{"".join(f"<li>{e(str(r))}</li>" for r in p.get("risks", []))}</ul>'
+            f'<p class="small">Autonomy per agent for this change: {e(", ".join(f"{a} L{l}" for a, l in level.items()))}</p>')
+
+
+def _diff_html(diff: str) -> str:
+    lines = diff.splitlines()[:3000]
+    if not lines:
+        return '<p class="muted">Empty diff.</p>'
+    out = []
+    for l in lines:
+        cls = "add" if l.startswith("+") and not l.startswith("+++") else "del" if l.startswith("-") and not l.startswith("---") else ""
+        out.append(f'<div class="{cls}"><pre>{e(l)}</pre></div>')
+    return f'<div class="diff">{"".join(out)}</div>'
+
+
+def _evidence_html(ch) -> str:
+    rnd = ch["round"]
+    val = orchestrator.latest(ch["id"], "validation", rnd) or orchestrator.latest(ch["id"], "validation")
+    rev = orchestrator.latest(ch["id"], "review", rnd) or orchestrator.latest(ch["id"], "review")
+    chk = orchestrator.latest(ch["id"], "checks", rnd) or orchestrator.latest(ch["id"], "checks")
+    out = ""
+    if chk:
+        out += "<h4>Deterministic checks</h4><table>" + "".join(
+            f'<tr><td>{_badge("pass", "ok") if c["ok"] else _badge("FAIL", "bad")}</td><td>{e(c["name"])}</td>'
+            f'<td><details><summary class="small">output</summary><pre class="code">{e(c["detail"][-4000:])}</pre></details></td></tr>'
+            for c in chk["results"]) + "</table>"
+    if val:
+        verdicts = {v.get("id"): v for v in val.get("requirements", []) if isinstance(v, dict)}
+        rows = ""
+        for r in val.get("matrix", []):
+            v = verdicts.get(r["id"], {})
+            vd = v.get("verdict", "unverifiable")
+            rows += (f'<tr><td><b>{e(r["id"])}</b></td><td>{_badge(vd, "ok" if vd == "met" else "bad")}</td>'
+                     f'<td class="small">{e(", ".join(r["code"]) or "-")}</td><td class="small">{e(", ".join(r["tests"]) or "-")}</td>'
+                     f'<td class="small">{e(str(v.get("note", "")))}<br>{e(", ".join(map(str, v.get("evidence", []))))}</td></tr>')
+        blocks = "".join(f"<li>{e(b)}</li>" for b in val.get("blocking", []))
+        out += (f'<h4>Requirements traceability (Validator)</h4><table><tr><th>Req</th><th>Verdict</th><th>Code</th><th>Tests</th>'
+                f'<th>Evidence</th></tr>{rows}</table>' + (f'<div class="banner bad"><ul>{blocks}</ul></div>' if blocks else "")
+                + (f'<p class="small">Scope creep: {e(", ".join(map(str, list(val.get("scope_creep") or []) + list(val.get("scope_creep_files") or []))))}</p>'
+                   if val.get("scope_creep") or val.get("scope_creep_files") else ""))
+    if rev:
+        fs = "".join(f'<tr><td>{_badge(str(f.get("severity")), "bad" if f.get("severity") in ("blocker", "major") else "")}</td>'
+                     f'<td class="small">{e(str(f.get("file")))}:{e(str(f.get("line")))}</td><td>{e(str(f.get("comment")))}'
+                     f'<br><span class="muted">{e(str(f.get("suggestion", "")))}</span></td></tr>' for f in rev.get("findings", []))
+        out += (f'<h4>Code Review: {e(str(rev.get("verdict")))}</h4><p>{e(str(rev.get("summary", "")))}</p>'
+                f'<table>{fs or "<tr><td class=muted>No findings.</td></tr>"}</table>')
+    return out or '<p class="muted">No evidence yet.</p>'
+
+
+def _ledger_html(ch) -> str:
+    rows = []
+    for r in orchestrator.ledger(ch["id"]):
+        d = r["data"]
+        summary = d.get("summary") or d.get("comment") or d.get("verdict") or ""
+        if r["kind"] == "checks":
+            summary = "passed" if d["passed"] else "failed: " + ", ".join(c["name"] for c in d["results"] if not c["ok"])
+        rows.append(f'<tr><td class="muted small">{_when(r["ts"])}</td><td>{_badge(r["agent"])}</td><td>{e(r["kind"])}'
+                    f'{" r" + str(d["round"] + 1) if "round" in d else ""}</td><td>{e(str(summary)[:300])}'
+                    f'<details><summary class="small">record</summary><pre class="code">{e(json.dumps(d, indent=1, ensure_ascii=False)[:8000])}</pre></details></td></tr>')
+    return f'<table>{"".join(rows) or "<tr><td class=muted>Nothing yet.</td></tr>"}</table>'
+
+
+@app.get("/change/{cid}", response_class=HTMLResponse)
+def change_page(cid: str):
+    ch = _change(cid)
+    st = ch["status"]
+    active = orchestrator.is_active(cid)
+    tone = "bad" if st in ("escalated", "failed", "killed") else "warn"
+    banner = f'<div class="banner {tone}">{e(ch["note"])}</div>' if ch["note"] else ""
+    if ch["paused"]:
+        banner += '<div class="banner warn">Paused by an admin. Agents wait before their next model call.</div>'
+    ctl = [_post(f"/change/{cid}/{'resume' if ch['paused'] else 'pause'}", "Resume" if ch["paused"] else "Pause")]
+    if st not in ("merged", "rejected", "killed"):
+        ctl.append(_post(f"/change/{cid}/kill", "Kill", "danger"))
+    if st in ("escalated", "failed", "killed"):
+        ctl.append(_post(f"/change/{cid}/retry", "Retry from last safe step"))
+    if st not in ("merged", "rejected"):
+        ctl.append(_post(f"/change/{cid}/reject", "Reject change", "danger"))
+    gate = ""
+    comment = '<textarea name="comment" placeholder="Comment (optional)"></textarea>'
+    if st == "await_g1":
+        fast = bool(ch["plan"].get("tasks"))
+        lv = "".join(f'<option value="{i}"{" selected" if i == ch["ceiling"] else ""}>L{i}</option>' for i in range(ch["ceiling"] + 1))
+        gate = (f'<div class="card you"><h3>{"G1 + G2 (fast lane)" if fast else "G1"}: sign the Change Intent Spec</h3>'
+                f'<p>Signing freezes the CIS. Agents cannot widen scope without a new version.</p>'
+                + _post(f"/change/{cid}/g1/approve", "Sign CIS" + (" and approve plan" if fast else ""), "primary",
+                        f'<label>Autonomy ceiling (lower only) <select name="ceiling">{lv}</select></label> {comment}')
+                + '<h4>Or answer the open questions and redraft</h4>'
+                + _post(f"/change/{cid}/g1/answer", "Redraft CIS", "", '<textarea name="answers" required placeholder="Answers to the questions"></textarea>')
+                + "</div>")
+    elif st == "await_g2":
+        gate = (f'<div class="card you"><h3>G2: approve the plan</h3>'
+                + _post(f"/change/{cid}/g2/approve", "Approve plan", "primary", comment)
+                + "<h4>Or send it back</h4>" + _post(f"/change/{cid}/g2/reject", "Re-plan", "",
+                                                     '<textarea name="comment" required placeholder="What should change in the plan?"></textarea>')
+                + "</div>")
+    elif st in ("await_g3", "escalated"):
+        gate = (f'<div class="card you"><h3>{"G3: approve the pull request" if st == "await_g3" else "Escalated: the agents stopped"}</h3>'
+                + (_post(f"/change/{cid}/g3/approve", "Approve and merge", "primary", comment) if st == "await_g3" else "")
+                + "<h4>Request changes (goes back to Development)</h4>"
+                + _post(f"/change/{cid}/g3/changes", "Request changes", "",
+                        '<textarea name="comment" required placeholder="What has to change?"></textarea>')
+                + f"{_evidence_html(ch)}</div>")
+    diff = ""
+    if ch["worktree"] and ch["plan"].get("base_sha") and Path(ch["worktree"]).exists():
+        try:
+            d = workspace.diff(Path(ch["worktree"]), ch["plan"]["base_sha"])
+            diff = f'<details><summary><b>Diff</b> <span class="muted">{e(ch["branch"])}</span></summary>{_diff_html(d)}</details>'
+        except workspace.WorkspaceError as ex:
+            diff = f'<p class="muted">Diff unavailable: {e(str(ex))}</p>'
+    decs = "".join(f'<tr><td>#{d["seq"]}</td><td>{_badge(d["status"], "ok" if d["status"] == "committed" else "bad" if d["status"] == "rejected" else "")}</td>'
+                   f'<td>{e(d["type"])}</td><td class="small">{e(", ".join(d["scope"]))}</td><td>{e(d["author"])}</td><td>{e(d["text"])}</td></tr>'
+                   for d in decisions.all_for(cid))
+    trace_rows = db.rows("SELECT id,agent,model,tokens_in,tokens_out,cost,ts FROM traces WHERE change_id=? ORDER BY ts DESC LIMIT 200", (cid,))
+    traces = "".join(f'<tr><td><a href="/trace/{t["id"]}">{t["id"]}</a></td><td>{e(t["agent"])}</td><td>{e(t["model"])}</td>'
+                     f'<td>{t["tokens_in"]}/{t["tokens_out"]}</td><td>{_money(t["cost"])}</td><td class="muted small">{_when(t["ts"])}</td></tr>'
+                     for t in trace_rows)
+    head = (f'<h2>{e(ch["title"])}</h2><p class="muted">{cid} · cell {e(ch["cell"] or "routing")} · sponsor {e(ch["sponsor"])} · '
+            f'{_money(ch["spent"])} of {_money(ch["budget"])} · {ch["tokens"]} tokens · '
+            f'{"agents working" if active else "idle"} · <a href="/audit?change={cid}">audit trail</a></p>')
+    body = (head + _steps(ch) + banner + f'<p>{" ".join(ctl)}</p>' + gate
+            + f'<div class="card"><details {"open" if st == "await_g1" else ""}><summary><b>Change Intent Spec</b></summary>{_cis_html(ch)}</details></div>'
+            + f'<div class="card"><details {"open" if st in ("await_g2", "await_g1") else ""}><summary><b>Plan (task DAG)</b></summary>{_plan_html(ch)}</details></div>'
+            + (f'<div class="card"><details><summary><b>Evidence</b></summary>{_evidence_html(ch)}</details></div>' if st not in ("await_g3", "escalated") and ch["worktree"] else "")
+            + live_pages.agents_card(cid) + live_pages.authorship_card(cid)
+            + (f'<div class="card">{diff}</div>' if diff else "")
+            + f'<div class="card"><details><summary><b>Decision log</b></summary><table>{decs or "<tr><td class=muted>No decisions.</td></tr>"}</table></details></div>'
+            + human_card(cid)
+            + f'<div class="card"><h3>Activity, in plain English</h3>{timeline(audit.events(cid, 40), False)}'
+            f'<p><a href="/audit?change={cid}">Full audit trail for this change</a> · <a href="/audit?change={cid}&cat=human">human decisions only</a>'
+            f' · <a href="/audit?change={cid}&cat=blocked">blocked actions only</a></p></div>'
+            + f'<div class="card"><details><summary><b>Run ledger</b> (raw handoffs, reviews, checks, gates)</summary>{_ledger_html(ch)}</details></div>'
+            + f'<div class="card"><details><summary><b>Model calls</b> ({len(trace_rows)})</summary><table>{traces}</table></details></div>'
+            + f'<details><summary class="muted">Original spec (normalized)</summary><pre class="code">{e(ch["spec_md"][:20000])}</pre></details>')
+    return _page(ch["title"], body, refresh=4 if st in orchestrator.RUNNING else 0)
+
+
+def human_card(cid: str) -> str:
+    """Human in the loop, made visible: every gate decision on this change, who made it and why."""
+    rows = []
+    for r in orchestrator.ledger(cid, "gate"):
+        d = r["data"]
+        v = d.get("verdict", "")
+        rows.append(f'<tr><td>{_badge(str(d.get("gate")), "human")}</td><td>{_badge(narrate.VERDICT.get(v, v), "ok" if v == "approved" else "bad" if v == "rejected" else "warn")}</td>'
+                    f'<td><b>{e(str(d.get("by", "")))}</b><br><span class="muted">{_when(r["ts"])}</span></td><td class="small">{e(str(d.get("comment", "")))}</td></tr>')
+    pending = {"await_g1": "G1", "await_g2": "G2", "await_g3": "G3", "escalated": "escalation"}.get(orchestrator.get(cid)["status"])
+    if pending:
+        rows.append(f'<tr><td>{_badge(pending, "human")}</td><td>{_badge("waiting for you", "human")}</td><td colspan=2 class="small">'
+                    f'Agents are stopped at this gate until a human decides (panel above).</td></tr>')
+    return (f'<div class="card"><h3>Human decisions</h3><p class="muted">Agents can only stop at a gate; only a human can pass it. '
+            f'G1 signs the scope, G2 approves the plan, G3 approves the merge.</p>'
+            f'<table><tr><th>Gate</th><th>Decision</th><th>Who / when</th><th>Comment</th></tr>'
+            f'{"".join(rows) or "<tr><td colspan=4 class=empty>No human decision yet.</td></tr>"}</table></div>')
+
+
+def _act(cid: str, csrf: str, fn, *args):
+    _csrf(csrf)
+    _change(cid)
+    try:
+        fn(*args)
+    except (orchestrator.GateError, workspace.WorkspaceError) as ex:
+        return _error(str(ex))
+    return RedirectResponse(f"/change/{cid}", 303)
+
+
+@app.post("/change/{cid}/g1/approve")
+def g1_approve(cid: str, csrf: str = Form(...), ceiling: int = Form(...), comment: str = Form("")):
+    return _act(cid, csrf, orchestrator.approve_g1, cid, ceiling, comment)
+
+
+@app.post("/change/{cid}/g1/answer")
+def g1_answer(cid: str, csrf: str = Form(...), answers: str = Form(...)):
+    return _act(cid, csrf, orchestrator.answer_g1, cid, answers)
+
+
+@app.post("/change/{cid}/g2/approve")
+def g2_approve(cid: str, csrf: str = Form(...), comment: str = Form("")):
+    return _act(cid, csrf, orchestrator.approve_g2, cid, comment)
+
+
+@app.post("/change/{cid}/g2/reject")
+def g2_reject(cid: str, csrf: str = Form(...), comment: str = Form(...)):
+    return _act(cid, csrf, orchestrator.reject_g2, cid, comment)
+
+
+@app.post("/change/{cid}/g3/approve")
+def g3_approve(cid: str, csrf: str = Form(...), comment: str = Form("")):
+    return _act(cid, csrf, orchestrator.approve_g3, cid, comment)
+
+
+@app.post("/change/{cid}/g3/changes")
+def g3_changes(cid: str, csrf: str = Form(...), comment: str = Form(...)):
+    return _act(cid, csrf, orchestrator.request_changes_g3, cid, comment)
+
+
+@app.post("/change/{cid}/reject")
+def change_reject(cid: str, csrf: str = Form(...)):
+    return _act(cid, csrf, orchestrator.reject, cid, "")
+
+
+@app.post("/change/{cid}/pause")
+def change_pause(cid: str, csrf: str = Form(...)):
+    return _act(cid, csrf, orchestrator.pause, cid, True)
+
+
+@app.post("/change/{cid}/resume")
+def change_resume(cid: str, csrf: str = Form(...)):
+    return _act(cid, csrf, orchestrator.pause, cid, False)
+
+
+@app.post("/change/{cid}/kill")
+def change_kill(cid: str, csrf: str = Form(...)):
+    return _act(cid, csrf, orchestrator.kill, cid)
+
+
+@app.post("/change/{cid}/retry")
+def change_retry(cid: str, csrf: str = Form(...)):
+    return _act(cid, csrf, orchestrator.retry, cid)
+
+
+@app.post("/admin/kill-all/{state}")
+def kill_all(state: str, csrf: str = Form(...)):
+    _csrf(csrf)
+    if state not in ("on", "off"):
+        raise HTTPException(404)
+    orchestrator.kill_all(state == "on")
+    return RedirectResponse("/", 303)
+
+
+# ---- audit, traces, policy, graph ------------------------------------------------------------------------------
+
+def timeline(events, show_change: bool = True) -> str:
+    """Audit events as plain-English sentences; the signed raw record stays behind 'details'."""
+    reads = ("read_file", "list_files", "search_code", "find_symbol", "callers_of", "search_designs", "read_decisions")
+    merged = []
+    for ev in events:  # consecutive reads by one agent run collapse into one line, so decisions stand out
+        d = ev["data"]
+        prev = merged[-1] if merged else None
+        if (prev and ev["kind"] == prev["kind"] == "tool.call" and d.get("tool") in reads
+                and prev["data"].get("tool") in reads and d.get("run") and prev["data"].get("run") == d.get("run")):
+            prev.setdefault("group", [prev]).append(ev)
+            continue
+        merged.append(ev)
+    items = []
+    for ev in merged:
+        d = ev["data"]
+        n = narrate.describe(ev["kind"], ev["actor"], d)
+        if ev.get("group"):
+            def target(x):
+                args = x["data"].get("args", {})
+                return str(args.get("path") or args.get("pattern") or args.get("name") or args.get("node_id")
+                           or args.get("query") or ("the decision log" if x["data"].get("tool") == "read_decisions" else "the repository"))
+            names = list(dict.fromkeys(target(x) for x in ev["group"]))
+            n["text"] = f"{n['actor']} looked at {len(ev['group'])} things: " + ", ".join(names[:10]) + (" …" if len(names) > 10 else "")
+        who = (_badge("HUMAN", "human") if n["human"] else _badge("AGENT", "info") if ev["actor"] in narrate.AGENTS
+               and ev["actor"] not in ("orchestrator", "gateway", "knowledge_ingestor", "admin") else _badge("SYSTEM"))
+        links = []
+        if TID.match(str(d.get("trace", ""))):
+            links.append(f'<a href="/trace/{d["trace"]}">prompt and reply</a>')
+        if re.fullmatch(r"[0-9a-f]{12}", str(d.get("run", ""))):
+            links.append(f'<a href="/run/{d["run"]}">agent run</a>')
+        if show_change and ev["change_id"] and CID.match(ev["change_id"]):
+            links.append(f'<a href="/change/{ev["change_id"]}">change {ev["change_id"]}</a>')
+        tone = f' {_badge({"ok": "done", "warn": "attention", "bad": "blocked" if n["category"] == "blocked" else "problem"}[n["tone"]], n["tone"])}' if n["tone"] else ""
+        items.append(
+            f'<li class="{n["category"]}"><div class="when">{time.strftime("%H:%M:%S", time.localtime(ev["ts"]))}<br>'
+            f'{time.strftime("%b %d", time.localtime(ev["ts"]))}</div><div class="who">{who}<br>{e(n["actor"])}</div>'
+            f'<div><div class="txt">{e(n["text"])}{tone}</div><div class="raw muted">{" · ".join(links)}'
+            f'<details><summary class="small">signed record #{ev["seq"]} · {ev["hash"][:12]}</summary>'
+            f'<pre class="code">{e(json.dumps({"kind": ev["kind"], "actor": ev["actor"], "data": d}, indent=1, ensure_ascii=False)[:4000])}</pre>'
+            f'</details></div></div></li>')
+    return f'<ul class="tl">{"".join(items)}</ul>' if items else '<p class="empty">No events match.</p>'
+
+
+@app.get("/audit", response_class=HTMLResponse)
+def audit_page(change: str = "", cat: str = ""):
+    if (change and not CID.match(change)) or cat not in {c for c, _ in narrate.CATEGORIES}:
+        raise HTTPException(404)
+    intact, n, why = audit.verify()
+    evs = audit.events(change or None, 1500)
+    if cat:
+        evs = [ev for ev in evs if narrate.describe(ev["kind"], ev["actor"], ev["data"])["category"] == cat]
+    evs = evs[:400]
+    q = f"&change={change}" if change else ""
+    tabs = "".join(f'<a class="{"on" if c == cat else ""}" href="/audit?cat={c}{q}">{e(label)}</a>' for c, label in narrate.CATEGORIES)
+    banner = (f'<div class="banner {"ok" if intact else "bad"}"><b>{"Tamper check passed." if intact else "TAMPERING DETECTED."}</b> '
+              f'{n} signed events verified (hash chain + HMAC + head anchor){"" if intact else ": " + e(why)}.</div>')
+    head = (f'<h2>Audit trail{" for change " + e(change) if change else ""}</h2><p class="muted">Every action by every agent and '
+            f'human, in plain English, newest first. Each line is a signed, hash-chained record: open “signed record” '
+            f'for the raw data, “prompt and reply” for the exact model call.</p>')
+    return _page("Audit trail", head + banner + f'<div class="card"><div class="tabs">{tabs}</div>{timeline(evs, not change)}</div>')
+
+
+@app.get("/trace/{tid}", response_class=HTMLResponse)
+def trace_page(tid: str):
+    t = db.one("SELECT * FROM traces WHERE id=?", (tid,)) if TID.match(tid) else None
+    if not t:
+        raise HTTPException(404)
+    msgs = "".join(f'<h4>{e(m["role"])}</h4><pre class="code">{e(m["content"][:30000])}</pre>' for m in json.loads(t["prompt"]))
+    return _page("Trace", f'<h2>Model call {tid}</h2><p class="muted">{e(t["agent"])} · {e(t["model"])} · '
+                 f'{t["tokens_in"]} in / {t["tokens_out"]} out · {_money(t["cost"])} · guardrails {e(t["guardrails"])} · '
+                 f'<a href="/change/{t["change_id"]}">change</a></p><div class="card"><h4>system</h4><pre class="code">{e(t["system"])}</pre>'
+                 f'{msgs}<h4>completion</h4><pre class="code">{e(t["completion"])}</pre></div>')
+
+
+@app.get("/policy", response_class=HTMLResponse)
+def policy_page():
+    pol = policy.rules()
+    agents = list(pol["agents"])
+    head = "".join(f"<th>{e(r)} (L{p['ceiling']})</th>" for r, p in pol["risk"].items())
+    rows = ""
+    for cid, cell in cells.all_cells().items():
+        for a in agents:
+            cellv = "".join(f"<td>L{policy.effective_level(a, {'ceiling': p['ceiling']}, cell)}</td>" for p in pol["risk"].values())
+            rows += (f'<tr><td>{e(cid)}</td><td>{e(a)}</td>{cellv}<td class="small">{e(", ".join(cell["scope"].get(a, [])) or "-")}</td>'
+                     f'<td class="small">{e(", ".join(pol["agents"][a]["tools"]) or "none (quarantined)")}</td></tr>')
+    return _page("Policy", f'<h2>Policy {e(pol.get("version", ""))}</h2><p class="muted">Effective autonomy = min(agent, CIS ceiling, cell). '
+                 f'Change these files by reviewed PR; agents cannot read them.</p><div class="card"><table><tr><th>Cell</th><th>Agent</th>'
+                 f'{head}<th>Write scope</th><th>Tools</th></tr>{rows}</table></div>'
+                 f'<div class="cols"><div class="card"><h4>{e(str(config.POLICY_FILE))}</h4><pre class="code">{e(config.POLICY_FILE.read_text("utf-8"))}</pre></div>'
+                 f'<div class="card"><h4>{e(str(config.CELLS_FILE))}</h4><pre class="code">{e(config.CELLS_FILE.read_text("utf-8"))}</pre></div></div>')
+
+
+@app.get("/graph", response_class=HTMLResponse)
+def graph_page(cell: str = "", q: str = ""):
+    cs = cells.all_cells()
+    cell = cell if cell in cs else next(iter(cs), "")
+    if not cell:
+        return _page("Code graph", "<p>No cells configured.</p>")
+    st = codegraph.stats(cell)
+    res = ""
+    if q.strip():
+        for n in codegraph.find(cell, q[:200], 15):
+            callers = ", ".join(c["id"] for c in codegraph.related(cell, n["id"], "calls", "in")[:8])
+            tests = ", ".join(t["id"] for t in codegraph.related(cell, n["id"], "tested_by", "out")[:8])
+            res += (f'<tr><td><code>{e(n["id"])}</code></td><td>{e(n["kind"])}</td><td class="small">{e(n["file"])}:{n["line"]}</td>'
+                    f'<td class="small">{e(callers) or "-"}</td><td class="small">{e(tests) or "-"}</td></tr>')
+        res = f'<table><tr><th>Node</th><th>Kind</th><th>Where</th><th>Called by</th><th>Tested by</th></tr>{res or "<tr><td class=muted>No match.</td></tr>"}</table>'
+    opts = "".join(f'<option{" selected" if c == cell else ""}>{e(c)}</option>' for c in cs)
+    return _page("Code graph", f'<h2>Code graph</h2><div class="card"><form method="get" action="/graph"><select name="cell">{opts}</select> '
+                 f'<input type="text" name="q" value="{e(q)}" placeholder="symbol or file name" style="width:300px"> <button>Find</button></form>'
+                 f'<p class="muted">{st["nodes"]} nodes, {st["edges"]} edges @ {e(st["sha"][:10] or "not built")} · '
+                 f'{_post("/graph/rebuild/" + cell, "Rebuild")}</p>{res}</div>')
+
+
+@app.post("/graph/rebuild/{cell}")
+def graph_rebuild(cell: str, csrf: str = Form(...)):
+    _csrf(csrf)
+    cs = cells.all_cells()
+    if cell not in cs:
+        raise HTTPException(404)
+    try:
+        codegraph.build(cs[cell], force=True)
+    except workspace.WorkspaceError as ex:
+        return _error(str(ex))
+    return RedirectResponse(f"/graph?cell={cell}", 303)
