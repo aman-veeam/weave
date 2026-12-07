@@ -25,7 +25,16 @@ def main():
     sub.add_parser("reindex", help="rebuild the design-doc search index")
     s = sub.add_parser("search", help="search the design docs from the terminal")
     s.add_argument("query")
+    sub.add_parser("rag-secret", help="create the knowledge-database password file (never overwrites)")
+    sub.add_parser("rag-migrate", help="apply pending knowledge-database migrations")
+    sub.add_parser("rag-status", help="show knowledge-database health, migrations and indexed repos")
     a = ap.parse_args()
+
+    if a.cmd in ("rag-secret", "rag-migrate", "rag-status"):
+        from .rag import cli
+        from .rag.settings import PostgresSettings
+        print(getattr(cli, a.cmd.removeprefix("rag-"))(PostgresSettings.from_env()))
+        return
 
     if a.cmd == "web":
         print("Starting the WEAVE console (first start can take a while)...", flush=True)
