@@ -56,6 +56,14 @@ class VectorTable:
             return bool(c.execute(text("SELECT to_regclass(:t) IS NOT NULL"),
                                   {"t": self._settings.qualified_table_name}).scalar())
 
+    def paths(self, repo: str, branch: str) -> set[str]:
+        """Distinct file paths indexed for one repo and branch."""
+        _ = self.store  # creates the table on first use
+        with self._db.engine.connect() as c:
+            rs = c.execute(text(f"SELECT DISTINCT metadata_->>'path' AS p FROM {self._settings.qualified_table_name} "
+                                "WHERE metadata_->>'repo' = :r AND metadata_->>'branch' = :b"), {"r": repo, "b": branch})
+            return {r.p for r in rs}
+
     def row_count(self) -> int:
         with self._db.engine.connect() as c:
             return c.execute(text(f"SELECT count(*) FROM {self._settings.qualified_table_name}")).scalar()

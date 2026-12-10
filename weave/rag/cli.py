@@ -75,6 +75,16 @@ def ingest(settings: PostgresSettings, repos: list[str] | None = None, fetch: bo
         svc.close()
 
 
+def sync_designs(settings: PostgresSettings) -> str:
+    from . import designs
+    from .service import KnowledgeService
+    svc = KnowledgeService(settings, use_reranker=False)
+    try:
+        return designs.sync(svc.ingestor).summary()
+    finally:
+        svc.close()
+
+
 def search(settings: PostgresSettings, query: str, repos=None, branches=None, source=None, k: int = 5,
            rerank: bool = True, show_context: bool = False) -> str:
     from ..control import audit

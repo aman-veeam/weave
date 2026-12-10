@@ -87,7 +87,8 @@ def _knowledge_service():
 def search_knowledge(query: str, repo: str | None = None, branch: str | None = None, source: str | None = None,
                      k: int = 5) -> str:
     """Search the indexed source repositories (code and docs, every indexed branch). Returns cited passages:
-    repo@branch path:lines @ commit (symbol). repo / branch narrow the search; source is "code" or "doc".
+    repo@branch path:lines @ commit (symbol). repo / branch narrow the search; source is "code", "doc" or "design"
+    (approved design docs, repo "design-docs", once `rag-designs-sync` has run).
     Answer only from passages that state the answer; if none does, say the indexed code does not cover it."""
     from .rag.retriever import AccessContext
     svc = _knowledge_service()

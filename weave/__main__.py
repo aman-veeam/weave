@@ -36,10 +36,12 @@ def main():
     rs.add_argument("query")
     rs.add_argument("--repo", action="append")
     rs.add_argument("--branch", action="append")
-    rs.add_argument("--source", choices=["code", "doc"])
+    rs.add_argument("--source", choices=["code", "doc", "design"])
     rs.add_argument("-k", type=int, default=5)
     rs.add_argument("--no-rerank", action="store_true")
     rs.add_argument("--context", action="store_true", help="print the packed, cited context block")
+    sub.add_parser("rag-designs-sync", help="index approved design docs as repo design-docs (side by side with "
+                                            "search_designs, for comparison)")
     re_ = sub.add_parser("rag-eval", help="measure retrieval quality on a golden question set")
     re_.add_argument("--golden", default="tests/rag/golden_rw.toml")
     re_.add_argument("--no-rerank", action="store_true")
@@ -53,6 +55,8 @@ def main():
             print(cli.fetch_models())
         elif a.cmd == "rag-ingest":
             print(cli.ingest(pg, a.repo, fetch=not a.no_fetch))
+        elif a.cmd == "rag-designs-sync":
+            print(cli.sync_designs(pg))
         elif a.cmd == "rag-eval":
             from pathlib import Path
             print(cli.evaluate_index(pg, Path(a.golden), rerank=not a.no_rerank))

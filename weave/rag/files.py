@@ -28,7 +28,7 @@ class SourceFile:
     text: str
     blob_sha: str
     language: str | None  # tree-sitter language name, None for plain text
-    source: str           # "code" or "doc"
+    source: str           # "code" or "doc"; "design" for approved design docs (designs.py)
 
     @property
     def is_markdown(self) -> bool:
