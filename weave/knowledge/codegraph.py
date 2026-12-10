@@ -1,7 +1,8 @@
 """Code knowledge graph per cell, versioned by commit SHA.
 
-v1 parser: Python `ast` for .py (classes, functions, imports, calls, tests); a regex pass for Go/TS/JS/Vue that
-finds declarations only. Production swaps this for tree-sitter + language servers behind the same queries.
+Parsers: Python `ast` for .py; tree-sitter (treesitter.py) for Go, TypeScript, JavaScript and Kotlin, with the same
+records: definitions, calls, imports and tests. A regex pass that finds declarations only remains for .vue files and
+as the fallback when a grammar cannot load.
 """
 import ast
 import hashlib
@@ -13,6 +14,7 @@ from pathlib import PurePosixPath
 from .. import db
 from ..control import bus
 from ..cell import workspace
+from . import treesitter
 
 DECL = {
     ".go": [r"^func\s+(?:\([^)]*\)\s*)?(\w+)", r"^type\s+(\w+)\s+(?:struct|interface)"],
@@ -34,7 +36,11 @@ def _module_of(path: str) -> str:
 
 def _is_test(path: str) -> bool:
     name = PurePosixPath(path).name
-    return path.startswith("tests/") or name.startswith("test_") or name.endswith(("_test.py", "_test.go", ".test.ts"))
+    return (path.startswith("tests/") or name.startswith("test_") or "/__tests__/" in f"/{path}"
+            or "/src/test/" in f"/{path}" or "/androidTest/" in f"/{path}"
+            or name.endswith(("_test.py", "_test.go", "Test.kt", "Tests.kt"))
+            or any(name.endswith(f".{kind}{ext}") for kind in ("test", "spec")
+                   for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs")))
 
 
 def _sig(text: str) -> str:
@@ -43,7 +49,7 @@ def _sig(text: str) -> str:
 
 def _python(path, src, nodes, edges, calls):
     try:
-        tree = ast.parse(src)
+        tree = ast.parse(src.removeprefix("\ufeff"))  # a byte-order mark is valid UTF-8 but not valid Python
     except SyntaxError:
         return
     fid = f"file:{path}"
@@ -83,7 +89,7 @@ def _python(path, src, nodes, edges, calls):
 
 def _extract(files):
     """files: iterable of (path, source). Returns (nodes, edges); a node is (id, kind, name, file, line, sig)."""
-    nodes, edges, calls = [], [], []
+    nodes, edges, calls, modules = [], [], [], []
     for path, src in files:
         ext = PurePosixPath(path).suffix
         nodes.append((f"file:{path}", "file", PurePosixPath(path).name, path, 1, _sig(src)))
@@ -92,14 +98,18 @@ def _extract(files):
             mod = _module_of(path)
             nodes.append((f"mod:{mod}", "module", mod, path, 1, ""))
             edges.append((f"mod:{mod}", f"file:{path}", "module_of"))
-        else:
-            for i, line in enumerate(src.splitlines(), 1):
+        elif ext in treesitter.LANGUAGES and (
+                m := treesitter.extract(path, src, _sig, nodes, edges, calls, _is_test(path))) is not None:
+            modules.append(m)
+        elif ext in DECL:
+            for i, line in enumerate(src.removeprefix("\ufeff").splitlines(), 1):
                 for rx in DECL[ext]:
                     m = re.match(rx, line)
                     if m:
                         sid = f"{ext[1:]}:{path}::{m.group(1)}"
                         nodes.append((sid, "symbol", m.group(1), path, i, _sig(line)))
                         edges.append((f"file:{path}", sid, "defines"))
+    treesitter.link_imports(modules, edges)
     by_name = {}
     for sid, kind, name, *_ in nodes:
         if kind in ("function", "method", "class"):
@@ -115,7 +125,7 @@ def _extract(files):
 
 def _wanted(path: str) -> bool:
     ext = PurePosixPath(path).suffix
-    return ext == ".py" or ext in DECL
+    return ext == ".py" or ext in DECL or ext in treesitter.LANGUAGES
 
 
 _locks: dict[str, threading.Lock] = defaultdict(threading.Lock)  # one writer per graph (main or overlay)
