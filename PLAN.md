@@ -41,7 +41,8 @@ can only stop at a gate, never pass one.**
 | Router (cell + model) | **Partial**: simple name match; fixed tier per role | `cells.route()`, `config.MODEL_TIERS` |
 | Intent qualifier (kNN + classifier + confidence) | **Not built** | workload comes from the Spec Analyst's output |
 | Semantic cache | **Not built** | no cache code exists |
-| Security Audit agent, Observability agent, Knowledge Curator | **Not built** | only secret scan + dependency-file block |
+| Security Audit agent | **Built** | L1 read-only LLM agent, in parallel with Code Review and the Validator; critical/high findings block and go back to the builders. Runs alongside the secret scan and dependency-file block |
+| Observability agent, Knowledge Curator | **Not built** | |
 | Mutation testing, self-learning loop, adapters | **Not built** | |
 | Multi-cell federation (A2A), Jira/Confluence connectors, SSO | **Not built** | one cell, paste text, OS user is the approver |
 

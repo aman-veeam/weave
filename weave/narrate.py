@@ -2,11 +2,12 @@
 import json
 
 AGENTS = {"spec_analyst": "Spec Analyst", "planner": "Planner", "development": "Development agent",
-          "test": "Test agent", "review": "Code Review agent", "validator": "Requirements Validator",
+          "test": "Test agent", "review": "Code Review agent", "validator": "Requirements Validator", "security": "Security Audit agent",
           "broadcast": "Broadcast agent", "orchestrator": "Orchestrator", "gateway": "AI gateway",
           "knowledge_ingestor": "Knowledge ingestor", "admin": "Admin"}
 GATES = {"G1": "signed the Change Intent Spec (G1)", "G1+G2": "signed the CIS and approved the plan (G1+G2)",
-         "G2": "reviewed the plan (G2)", "G3": "reviewed the pull request (G3)"}
+         "G2": "reviewed the plan (G2)", "G3": "reviewed the pull request (G3)",
+         "ESCALATION": "the escalated change and merged it, overriding what the agents left open"}
 VERDICT = {"approved": "approved", "rejected": "rejected", "revise": "answered the open questions",
            "changes_requested": "requested changes"}
 TOOL_VERB = {"read_file": "read", "list_files": "listed files in", "search_code": "searched the code for",
@@ -21,7 +22,7 @@ RULES = {"autonomy.ceiling": "its autonomy level is too low for this", "tool.all
 STATUS = {"intake": "the Spec Analyst is reading the spec", "await_g1": "waiting for a human to sign the spec (G1)",
           "planning": "the Planner is drafting the plan", "await_g2": "waiting for a human to approve the plan (G2)",
           "building": "Development and Test are working", "checking": "deterministic checks are running",
-          "reviewing": "Code Review and the Validator are reviewing", "await_g3": "waiting for a human to approve the PR (G3)",
+          "reviewing": "Code Review, the Validator and Security Audit are reviewing", "await_g3": "waiting for a human to approve the PR (G3)",
           "escalated": "stopped, waiting for a human", "merged": "merged", "approved": "approved", "rejected": "rejected",
           "failed": "failed", "killed": "killed"}
 CATEGORIES = [("", "Everything"), ("human", "Human decisions"), ("agent", "Agent actions"), ("blocked", "Blocked"),
@@ -118,9 +119,11 @@ def describe(kind: str, actor: str, d: dict) -> dict:
         return out("system", "Deterministic checks passed" if d.get("passed") else f"Deterministic checks failed: {', '.join(failed)}",
                    "ok" if d.get("passed") else "bad")
     if kind == "review.done":
-        rb, vb = d.get("review_blocking", 0), d.get("validator_blocking", 0)
-        return out("agent", "Code Review and Validator found nothing blocking" if not rb and not vb else
-                   f"Reviewers found {rb} blocking review finding(s) and {vb} validator block(s)", "ok" if not rb and not vb else "bad")
+        rb, vb, sb = d.get("review_blocking", 0), d.get("validator_blocking", 0), d.get("security_blocking", 0)
+        clean = not rb and not vb and not sb
+        return out("agent", "Code Review, Validator and Security Audit found nothing blocking" if clean else
+                   f"Reviewers found {rb} blocking review finding(s), {vb} validator block(s) and {sb} security finding(s)",
+                   "ok" if clean else "bad")
     if kind == "change.merged":
         return out("human", f"{a} merged the change into {d.get('into')} ({str(d.get('sha'))[:10]})", "ok")
     if kind == "change.merge_failed":
@@ -136,4 +139,12 @@ def describe(kind: str, actor: str, d: dict) -> dict:
         return out("system", f"Retention cleanup removed {d.get('events', 0)} events and {d.get('traces', 0)} traces")
     if kind == "error":
         return out("system", f"Internal error: {d.get('error')}", "bad")
+    if kind == "rag.retrieve":
+        hits = d.get("hits") or []
+        q = str(d.get("query", ""))[:120]
+        if not hits:
+            return out("agent", f"{a} searched the design docs for “{q}” and found nothing relevant", "warn")
+        top = "; ".join(str(h.get("section")) if str(h.get("section")).startswith(str(h.get("title")))
+                        else f"{h.get('title')} > {h.get('section')}" for h in hits[:3])
+        return out("agent", f"{a} retrieved {len(hits)} design-doc section(s) for “{q}”: {top}", "ok")
     return out("system", f"{a}: {kind} {json.dumps(d, ensure_ascii=False)[:200]}")

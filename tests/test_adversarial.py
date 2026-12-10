@@ -88,7 +88,7 @@ def test_console_survives_odd_model_shapes(client, monkeypatch):
     def model(m, system, msgs):
         return json.dumps(odd if "quarantined extractor" in system else {"actions": [{"tool": "finish", "args": plan}]}), 1, 1, 0.0
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, model)
-    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.")
+    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.", cell_id="k8s-linux")  # odd CIS names no workload
     ch = wait(cid)
     assert ch["status"] == "await_g1", ch["note"]
     assert [r["id"] for r in ch["cis"]["requirements"]] == ["R1", "R2"] and ch["cis"]["change_type"] == "feature"
@@ -262,3 +262,72 @@ def test_worktree_creation_is_idempotent_after_a_crash(cell):
     first = workspace.create_worktree(cell, cid)
     second = workspace.create_worktree(cell, cid)  # resume_all re-runs the step that created it
     assert first == second
+
+
+def test_live_flow_renders_escaped_without_scripts_or_inline_styles(client):
+    """The 3D flow is server-rendered SVG: no script, no style attribute (the CSP allows neither), and agent text
+    is escaped."""
+    login(client)
+    evil = '<script>alert(1)</script>"><img src=x onerror=alert(1)>'
+    cid = time.strftime("%y%m%d") + "-" + uuid.uuid4().hex[:6]
+    db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,cis) "
+           "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (cid, evil, "k8s-linux", "building", 0, 0, "me", "s.md", "h" * 64, "m",
+                                              json.dumps(CIS)))
+    db.run("INSERT INTO runs(id,change_id,cell,agent,task,tier,model,level,status,started,last_action,subscriptions) "
+           "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (uuid.uuid4().hex[:12], cid, "k8s-linux", "test", evil, "default", "m", 3,
+                                               "running", time.time(), evil, "[]"))
+    for path in (f"/change/{cid}/flow", f"/change/{cid}"):
+        r = client.get(path)
+        assert r.status_code == 200 and 'class="flow3d"' in r.text
+        assert "<script" not in r.text and "<img" not in r.text and " style=" not in r.text
+    flow = client.get(f"/change/{cid}/flow").text
+    assert "fl-run" in flow and "What can happen next" in flow and "Commit" in flow
+    db.run("UPDATE runs SET status='finished' WHERE change_id=?", (cid,))
+    db.run("UPDATE changes SET status='rejected' WHERE id=?", (cid,))
+
+
+def test_rag_page_and_retrievals_render_escaped(client):
+    """The RAG page and the change's retrieval card show agent queries and design-doc titles, both untrusted: they
+    must be escaped, with no script and no style attribute. Agents holding search_designs get a RAG tag."""
+    from weave.control import audit
+    login(client)
+    evil = '<script>alert(1)</script>"><img src=x onerror=alert(1)>'
+    cid = time.strftime("%y%m%d") + "-" + uuid.uuid4().hex[:6]
+    db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,cis) "
+           "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (cid, "rag", "k8s-linux", "reviewing", 0, 0, "me", "s.md", "h" * 64, "m",
+                                              json.dumps(CIS)))
+    audit.record("security", "rag.retrieve", cid, query=evil, task="R0-security", run="r1",
+                 hits=[{"doc": "d1", "title": evil, "section": evil, "version": 1, "score": 3.2}])
+    for path in ("/rag", f"/rag?q={evil}", f"/change/{cid}"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        assert "<script" not in r.text and "<img" not in r.text and " style=" not in r.text
+    page = client.get("/rag").text
+    assert "retrieval-augmented generation" in page and "Security Audit" in page and "&lt;script&gt;" in page
+    assert "RAG: design-doc retrievals (1)" in client.get(f"/change/{cid}").text
+    flow = client.get(f"/change/{cid}/flow").text
+    assert flow.count('class="fl-rag"') == 5  # planner (both lanes), development, review, security
+    db.run("UPDATE changes SET status='rejected' WHERE id=?", (cid,))
+
+
+def test_escalation_panel_offers_approve_with_the_open_items(client, tmp_path):
+    """An escalated change with a build shows Approve and merge next to Request changes, listing what the approval
+    overrides (escaped: check names and findings are agent-influenced text). Without a build it points to Retry."""
+    login(client)
+    evil = '<script>alert(1)</script>'
+    built, empty = (time.strftime("%y%m%d") + "-" + uuid.uuid4().hex[:6] for _ in range(2))
+    for cid, wt in ((built, str(tmp_path)), (empty, "")):
+        db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,cis,worktree) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (cid, "esc", "k8s-linux", "escalated", 0, 0, "me", "s.md", "h" * 64, "m",
+                                                  json.dumps(CIS), wt))
+    orchestrator.log(built, "orchestrator", "checks", {"round": 0, "passed": False, "files": [],
+                                                       "results": [{"name": evil, "ok": False, "detail": "x"}]})
+    page = client.get(f"/change/{built}").text
+    assert "Approve anyway and merge" in page and f"/change/{built}/escalation/approve" in page and "Request changes" in page
+    assert "Check failed: &lt;script&gt;" in page and "<script" not in page and " style=" not in page
+    page = client.get(f"/change/{empty}").text
+    assert "Escalated before anything was built" in page and "/escalation/approve" not in page
+    r = client.post(f"/change/{empty}/escalation/approve", data={"csrf": web._mac("csrf"), "comment": "ok"})
+    assert "Nothing has been built yet" in r.text
+    for cid in (built, empty):
+        db.run("UPDATE changes SET status='rejected' WHERE id=?", (cid,))

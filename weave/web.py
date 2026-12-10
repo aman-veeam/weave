@@ -77,6 +77,36 @@ table.grid{width:auto;margin:8px 0}.grid td,.grid th{border:1px solid var(--line
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}.tabs a{padding:6px 12px;border-radius:999px;border:1px solid var(--line);text-decoration:none;color:var(--ink);font-size:13px;background:#fff}
 .tabs a.on{background:var(--brand);color:#fff;border-color:var(--brand)}
 .empty{color:var(--muted);padding:18px;text-align:center}
+.fl-wrap{overflow-x:auto;perspective:1700px;margin:4px 0 6px}.flow3d{display:block;width:100%;min-width:900px;height:auto;transform:rotateX(11deg);transform-origin:50% 100%}
+.fl-zone{fill:#f7f8fc;stroke:#e4e8f1}.fl-floor{fill:#dfe4ee}.fl-zl{font-size:12px;fill:var(--muted)}
+.fl-ed{fill:none;stroke-width:1.6}.fl-ed-idle{stroke:#c9cfdd}.fl-ed-done{stroke:#7cc49b}
+.fl-ed-go{stroke:var(--brand);stroke-width:2.4;stroke-dasharray:7 6;animation:fl-flow .9s linear infinite}
+.fl-ah-idle{fill:#c9cfdd}.fl-ah-done{fill:#7cc49b}.fl-ah-go{fill:var(--brand)}
+.fl-el{font-size:11.5px;fill:var(--muted);paint-order:stroke;stroke:#f7f8fc;stroke-width:4px;stroke-linejoin:round}.fl-el-go{fill:var(--brand);font-weight:700}
+.fl-shadow{fill:rgba(20,26,42,.10)}
+.fl-f{fill:#fff;stroke:#aab3c7;stroke-width:1}.fl-t{fill:#eef1f7;stroke:#aab3c7;stroke-width:1}.fl-s{fill:#dfe4ee;stroke:#aab3c7;stroke-width:1}
+.fl-name{font-size:13px;font-weight:700;fill:var(--muted)}.fl-sub{font-size:11px;fill:var(--muted)}
+.fl-gate.fl-idle .fl-f{stroke:#c4b5fd}.fl-gate.fl-idle .fl-name{fill:var(--human)}
+.fl-done .fl-f{fill:#e3f6ea;stroke:#7cc49b}.fl-done .fl-t{fill:#d0eedb;stroke:#7cc49b}.fl-done .fl-s{fill:#b7e2c6;stroke:#7cc49b}.fl-done .fl-name{fill:#0b5132}.fl-done .fl-sub{fill:var(--ok)}
+.fl-run .fl-f{fill:#4338ca;stroke:#312e81}.fl-run .fl-t{fill:#6366f1;stroke:#312e81}.fl-run .fl-s{fill:#312e81;stroke:#312e81}.fl-run .fl-name{fill:#fff}.fl-run .fl-sub{fill:#e0e7ff}
+.fl-wait .fl-f{fill:#7c3aed;stroke:#5b21b6}.fl-wait .fl-t{fill:#a78bfa;stroke:#5b21b6}.fl-wait .fl-s{fill:#5b21b6;stroke:#5b21b6}.fl-wait .fl-name{fill:#fff}.fl-wait .fl-sub{fill:#ede9fe}
+.fl-next .fl-f{stroke:var(--brand);stroke-width:1.6;stroke-dasharray:5 3}.fl-next .fl-t{fill:#eef0ff;stroke:var(--brand)}.fl-next .fl-s{fill:#dfe3ff;stroke:var(--brand)}.fl-next .fl-name,.fl-next .fl-sub{fill:var(--brand)}
+.fl-fail .fl-f{fill:#fde7e7;stroke:var(--bad)}.fl-fail .fl-t{fill:#f9d0d0;stroke:var(--bad)}.fl-fail .fl-s{fill:#f0b4b4;stroke:var(--bad)}.fl-fail .fl-name,.fl-fail .fl-sub{fill:var(--bad)}
+.fl-skip{opacity:.35}
+.fl-run .fl-lift,.fl-wait .fl-lift{animation:fl-bob 1.8s ease-in-out infinite}
+.fl-run .fl-shadow,.fl-wait .fl-shadow{animation:fl-shad 1.8s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
+@keyframes fl-bob{50%{transform:translateY(-6px)}}@keyframes fl-shad{50%{transform:scale(.86);opacity:.55}}@keyframes fl-flow{to{stroke-dashoffset:-13}}
+@media(prefers-reduced-motion:reduce){.fl-lift,.fl-shadow,.fl-ed-go{animation:none!important}}
+.fl-panel{display:grid;grid-template-columns:1fr 1fr;gap:18px}@media(max-width:900px){.fl-panel{grid-template-columns:1fr}}
+.fl-list{margin:0;padding-left:18px}.fl-list li{margin-bottom:8px}
+.fl-run{margin:6px 0 0;padding:6px 10px;border-left:3px solid var(--brand);background:#f7f8ff;border-radius:6px}
+.fl-legend{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:13px;color:var(--muted)}
+.fl-key{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:4px;vertical-align:-2px;border:1px solid #aab3c7}
+.fl-key-run{background:#4338ca}.fl-key-wait{background:#7c3aed}.fl-key-done{background:#e3f6ea;border-color:#7cc49b}
+.fl-key-next{background:#fff;border:1.5px dashed #4338ca}.fl-key-skip{background:#fff;opacity:.4}.fl-key-fail{background:#fde7e7;border-color:#c62828}
+.fl-key-rag{width:auto;padding:0 5px;height:auto;font-size:10px;font-weight:700;color:#fff;background:#0e7490;border-color:#0e7490}
+.fl-rag rect{fill:#0e7490;stroke:#fff;stroke-width:1.2}.fl-rag text{font-size:8.5px;font-weight:700;fill:#fff;letter-spacing:.4px}
+.fl-skip .fl-rag{opacity:.6}
 """
 
 
@@ -154,7 +184,7 @@ def _page(title: str, body: str, code: int = 200, refresh: int = 0) -> HTMLRespo
         f'<!doctype html><html><head><meta charset="utf-8">{meta}<title>{e(title)} - WEAVE</title>'
         f'<link rel="stylesheet" href="/static.css"></head><body><header><a class="brand" href="/">WEAVE<small>AI-validated execution</small></a>'
         f'<nav><a href="/">Changes</a><a href="/live">Live agents</a><a href="/audit">Audit trail</a><a href="/policy">Policy</a>'
-        f'<a href="/graph">Code graph</a><a href="/kb">Design docs</a></nav>{_you_badge()}</header>'
+        f'<a href="/graph">Code graph</a><a href="/kb">Design docs</a><a href="/rag">RAG</a></nav>{_you_badge()}</header>'
         f"<main>{body}</main></body></html>", status_code=code)
 
 
@@ -189,7 +219,7 @@ def _valid_commit(doc_id: str, h: str) -> dict:
     return c
 
 
-from . import console, kb_pages, live_pages  # noqa: E402,F401  (registers the page routes)
+from . import console, flow_pages, kb_pages, live_pages, rag_pages  # noqa: E402,F401  (registers the page routes)
 from .cell import orchestrator  # noqa: E402
 
 

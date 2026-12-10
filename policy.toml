@@ -43,6 +43,10 @@ tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", 
 max_level = 1
 tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "read_decisions", "finish"]
 
+[agents.security]   # L1: comment and block on security findings, never writes
+max_level = 1
+tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs", "read_decisions", "finish"]
+
 [agents.broadcast]   # rules + small-model judge for decision conflicts; delivers context refreshes, holds no tools
 max_level = 1
 tools = []

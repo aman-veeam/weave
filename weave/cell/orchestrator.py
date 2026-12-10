@@ -1,9 +1,10 @@
-"""Orchestrator: owns each change end to end as a persisted state machine.
+"""Orchestrator: the API for each change. The flow itself is the LangGraph change graph (weave/graph/change_graph.py).
 
 intake -> await_g1 -> planning -> await_g2 -> building -> checking -> reviewing -> await_g3 -> merged
 Any blocking check or finding loops back to building (max MAX_REVIEW_ROUNDS) and then escalates to a human.
 Low-risk changes take the fast lane: the plan is drafted during intake and G1+G2 are one approval.
-Humans own every gate; the orchestrator can only stop at them.
+Humans own every gate; the graph can only stop at them (interrupt). The gate functions here check and audit the
+human's decision, set the status, and call start(): the change's thread resumes at the node that status names.
 """
 import getpass
 import hashlib
@@ -13,7 +14,6 @@ import threading
 import time
 import traceback
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .. import config, db
@@ -103,12 +103,13 @@ def submit(spec_name: str, data: bytes, cell_id: str = "", title: str = "") -> s
     return cid
 
 
-def start(cid: str):
+def start(cid: str, recover: bool = False):
+    """Advance the change's graph thread in a Python thread of its own, unless one is already running."""
     with _lock:
         t = _threads.get(cid)
         if t and t.is_alive():
             return
-        t = threading.Thread(target=_drive, args=(cid,), name=f"weave-{cid}", daemon=True)
+        t = threading.Thread(target=_drive, args=(cid, recover), name=f"weave-{cid}", daemon=True)
         _threads[cid] = t
         t.start()
 
@@ -119,27 +120,21 @@ def is_active(cid: str) -> bool:
 
 
 def resume_all():
-    """After a restart, pick up every change that was mid-step. Agent tasks already handed off in the current round
-    are not re-run, so a crash costs at most the task that was in flight."""
+    """After a restart, pick up every change that was mid-step. The checkpointer finishes the step that was running;
+    parallel branches and agent steps that had finished are not run again."""
     marks = ",".join("?" * len(RUNNING))
     for r in db.rows(f"SELECT id FROM changes WHERE status IN ({marks}) AND killed=1", RUNNING):
         set_status(r["id"], "killed", "Killed by an admin (the process stopped before the kill completed)")
     for r in db.rows(f"SELECT id FROM changes WHERE status IN ({marks}) AND killed=0", RUNNING):
-        start(r["id"])
+        start(r["id"], recover=True)
 
 
-def _drive(cid: str):
+def _drive(cid: str, recover: bool = False):
+    from ..graph import change_graph  # imports this module
     try:
-        while True:
-            ch = get(cid)
-            if not ch:
-                return
-            why = policy.killed(cid)
-            if why and ch["status"] not in ("merged", "rejected", "killed"):
-                raise gateway.Killed(why)
-            if ch["status"] not in RUNNING:
-                return
-            STEPS[ch["status"]](ch)
+        change_graph.advance(cid, recover)
+    except change_graph.Stop:
+        return  # a human closed the change while a node was running
     except gateway.Killed as e:
         set_status(cid, "killed", str(e))
     except (gateway.GatewayError, workspace.WorkspaceError, intake.parse.Rejected) as e:
@@ -149,22 +144,7 @@ def _drive(cid: str):
         set_status(cid, "failed", f"Internal error: {e!r}")
 
 
-# ---- steps -------------------------------------------------------------------------------------------------------
-
-def step_intake(ch):
-    answers = ch["cis"].get("answers", "") if ch["cis"] else ""
-    out = intake.analyze(ch, answers)
-    out["cis"]["answers"] = answers  # kept, so a second round of questions builds on the first
-    update(ch["id"], cell=out["cell"], cis=out["cis"], risk=out["risk"], ceiling=out["ceiling"],
-           budget=out["budget"] + ch["spent"], title=out["title"])
-    log(ch["id"], "spec_analyst", "cis", {"version": len(ledger(ch["id"], "cis")) + 1, "risk": out["risk"]})
-    if policy.risk_profile(out["risk"]).get("fast_lane"):
-        ch = get(ch["id"])
-        _plan(ch)
-        set_status(ch["id"], "await_g1", "Fast lane: low risk, the CIS and the plan are approved together")
-    else:
-        set_status(ch["id"], "await_g1", "Waiting for the engineer to sign the CIS (G1)")
-
+# ---- helpers the graph nodes share -------------------------------------------------------------------------------------------------------
 
 def _cis_text(ch) -> str:
     c = ch["cis"]
@@ -200,11 +180,6 @@ def _plan(ch, feedback: str = ""):
     return plan
 
 
-def step_planning(ch):
-    _plan(ch, ch["plan"].get("feedback", "") if ch["plan"] else "")
-    set_status(ch["id"], "await_g2", "Waiting for the plan review (G2)")
-
-
 def _feedback(ch) -> str:
     """Everything the previous round produced that the builders must answer."""
     rnd = ch["round"] - 1
@@ -220,6 +195,13 @@ def _feedback(ch) -> str:
             parts.append("CODE REVIEW FINDINGS (blocker/major, answer each):\n" + "\n".join(
                 f"- {f.get('id')} [{f.get('severity')}] {f.get('file')}:{f.get('line')} {f.get('comment')} "
                 f"Suggestion: {f.get('suggestion', '')}" for f in fs))
+    sec = latest(ch["id"], "security", rnd)
+    if sec:
+        fs = [f for f in sec.get("findings", []) if f.get("severity") in ("critical", "high")]
+        if fs:
+            parts.append("SECURITY AUDIT FINDINGS (critical/high, answer each):\n" + "\n".join(
+                f"- {f.get('id')} [{f.get('severity')}] {f.get('cwe', '')} {f.get('file')}:{f.get('line')} "
+                f"{f.get('comment')} Suggestion: {f.get('suggestion', '')}" for f in fs))
     val = latest(ch["id"], "validation", rnd)
     if val and val.get("blocking"):
         parts.append("REQUIREMENTS VALIDATOR (blocking):\n" + "\n".join(f"- {b}" for b in val["blocking"]))
@@ -229,109 +211,8 @@ def _feedback(ch) -> str:
     return "\n\n".join(parts)
 
 
-def step_building(ch):
-    cell = cells.get(ch["cell"])
-    if not ch["worktree"]:
-        branch, wt, base = workspace.create_worktree(cell, ch["id"])
-        update(ch["id"], branch=branch, worktree=str(wt))
-        plan = dict(ch["plan"], base_sha=base)
-        update(ch["id"], plan=plan)
-        audit.record("orchestrator", "workspace.created", ch["id"], branch=branch, base=base)
-        ch = get(ch["id"])
-    wt = Path(ch["worktree"])
-    if ch["round"] == 0 and not decisions.committed(ch["id"]):
-        for c in ch["plan"].get("contracts", []):  # contract-first: both builders code against these
-            decisions.propose(ch["id"], "interface_contract", [c.get("name", "contract")], "planner",
-                              f"{c.get('signature', '')} -- {c.get('semantics', '')}")
-    feedback = _feedback(ch) if ch["round"] else ""
-    tasks = ch["plan"].get("tasks", [])
-    base_task = _cis_text(ch) + f"\n\nDesign notes from the approved plan:\n{ch['plan'].get('design_notes', '')}"
-    if feedback:
-        base_task += (f"\n\nROUND {ch['round'] + 1} of {_round_limit(ch)}. Fix what the previous round found:\n"
-                      + agents.wrap("the previous round's checks, reviewers and humans", feedback))
-    done = {h["data"].get("task") for h in ledger(ch["id"], "handoff") if h["data"].get("round") == ch["round"]}
-
-    def dev_chain():
-        dev_tasks = [t for t in tasks if t["agent"] == "development"] or [{"id": "T-dev", "title": "Implement the CIS"}]
-        if ch["round"]:  # later rounds: one instance answers all feedback at once
-            dev_tasks = [{"id": f"R{ch['round']}-dev", "title": "Address the feedback above",
-                          "files": sorted({f for t in dev_tasks for f in t.get("files", [])})}]
-        for t in dev_tasks:
-            if t["id"] in done:  # already handed off before a restart: do not pay for it twice
-                continue
-            prompt = agents.DEV.format(header=agents.header(cell, ch))
-            task = base_task + f"\n\nYOUR TASK {t['id']}: {t.get('title')}\nFiles: {t.get('files', [])}\n" \
-                               f"Requirements: {t.get('requirements', [])}"
-            rep = agents.run_agent(agents.Run(ch, cell, "development", t["id"], wt, t.get("files", [])), prompt, task, agents.DEV_SCHEMA,
-                                   required=("summary",))
-            rep = schema.report(rep, list_keys=("files", "decisions", "assumptions", "known_gaps", "responses"),
-                                dict_keys=("requirements", "confidence"))
-            log(ch["id"], "development", "handoff", {**rep, "round": ch["round"], "task": t["id"]})
-
-    def test_task():
-        if "test" in done or (ch["round"] and not re.search(r"tests?/|test_|TEST|VALIDATOR|HUMAN", feedback)):
-            return  # handed off already, or nothing for the Test agent to answer this round
-        ts = [t for t in tasks if t["agent"] == "test"]
-        prompt = agents.TEST.format(header=agents.header(cell, ch))
-        task = base_task + "\n\nYOUR TASKS:\n" + ("\n".join(f"- {t['id']}: {t.get('title')} files {t.get('files', [])}"
-                                                            for t in ts) or "- write acceptance tests for every requirement")
-        task += "\n\nCommitted decisions:\n" + agents.wrap("the decision log (agent-authored)", decisions.render(ch["id"]))
-        rep = agents.run_agent(agents.Run(ch, cell, "test", f"R{ch['round']}-test", wt,
-                                           [f for t in tasks for f in t.get("files", [])]), prompt, task,
-                               agents.TEST_SCHEMA, required=("summary",))
-        rep = schema.report(rep, list_keys=("tests", "expected_failures", "notes"), dict_keys=("requirements",))
-        log(ch["id"], "test", "handoff", {**rep, "round": ch["round"], "task": "test"})
-
-    with ThreadPoolExecutor(2) as ex:  # Development and Test run in parallel from the same contracts
-        futs = [ex.submit(dev_chain), ex.submit(test_task)]
-        for f in futs:
-            f.result()
-    sha = workspace.commit(wt, f"weave({ch['id']}): round {ch['round'] + 1} - {ch['title']}\n\n"
-                               f"WEAVE-Change: {ch['id']}\nWEAVE-CIS: {ch['cis_hash']}\nWEAVE-Agents: development, test\n"
-                               f"Sponsored-by: {ch['sponsor']}")
-    audit.record("orchestrator", "workspace.commit", ch["id"], sha=sha, round=ch["round"])
-    set_status(ch["id"], "checking", f"Round {ch['round'] + 1}: running deterministic checks")
-
-
-def step_checking(ch):
-    cell, wt = cells.get(ch["cell"]), Path(ch["worktree"])
-    base = ch["plan"]["base_sha"]
-    results = []
-    for cmd in cell.get("checks", []):
-        r = workspace.run_in_cell(cell, wt, cmd)
-        results.append({"name": r["cmd"], "ok": r["code"] == 0, "detail": r["output"]})
-    diff = workspace.diff(wt, base)
-    added = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
-    _, secrets = gateway.redact(added)
-    results.append({"name": "secret scan", "ok": not secrets, "detail": ", ".join(secrets) or "clean"})
-    files = workspace.changed_files(wt, base)
-    allowed = cell["scope"].get("development", []) + cell["scope"].get("test", [])
-    outside = [f for f in files if not policy.matches(f, allowed)]
-    results.append({"name": "write scope", "ok": not outside, "detail": ", ".join(outside) or f"{len(files)} files, all in scope"})
-    deps = [f for f in files if policy.matches(f, policy.rules()["paths"]["dependency_files"])]
-    results.append({"name": "dependency change", "ok": not deps, "detail": ", ".join(deps) or "none"})
-    if not files:
-        results.append({"name": "non-empty change", "ok": False, "detail": "the round produced no file changes"})
-    passed = all(r["ok"] for r in results)
-    log(ch["id"], "checks", "checks", {"round": ch["round"], "passed": passed, "results": results, "files": files})
-    audit.record("orchestrator", "checks.run", ch["id"], round=ch["round"], passed=passed,
-                 failed=[r["name"] for r in results if not r["ok"]])
-    if passed:
-        set_status(ch["id"], "reviewing", "Checks passed: Code Review and Requirements Validator are running")
-    else:
-        _next_round(ch, "Deterministic checks failed")
-
-
 def _round_limit(ch) -> int:
     return int(ch["plan"].get("round_limit") or config.MAX_REVIEW_ROUNDS)
-
-
-def _next_round(ch, why: str):
-    if ch["round"] + 1 >= _round_limit(ch):
-        set_status(ch["id"], "escalated", f"{why} after {ch['round'] + 1} rounds. A human has to decide.")
-        return
-    update(ch["id"], round=ch["round"] + 1)
-    set_status(ch["id"], "building", f"{why}: back to Development (round {ch['round'] + 2})")
 
 
 def traceability(ch, files: list[str], wt) -> list[dict]:
@@ -358,65 +239,10 @@ def traceability(ch, files: list[str], wt) -> list[dict]:
     return rows
 
 
-def step_reviewing(ch):
-    cell, wt = cells.get(ch["cell"]), Path(ch["worktree"])
-    base = ch["plan"]["base_sha"]
-    diff = workspace.diff(wt, base)
-    files = workspace.changed_files(wt, base)
-    matrix = traceability(ch, files, wt)
-    chk = latest(ch["id"], "checks", ch["round"]) or {}
-    handoffs = "\n".join(json.dumps(h["data"], ensure_ascii=False)[:3000] for h in ledger(ch["id"], "handoff")[-3:])
-    imp = ch["cis"].get("impact", {})
-    planned = {f for t in ch["plan"].get("tasks", []) for f in t.get("files", [])}
-    creep = [f for f in files if f not in set(imp.get("files", [])) | set(imp.get("callers", [])) | set(imp.get("tests", [])) | planned
-             and not f.startswith("tests/")]
-    ctx = (_cis_text(ch) + "\n\nCommitted decisions:\n" + agents.wrap("the decision log (agent-authored)", decisions.render(ch["id"]))
-           + "\n\nDevelopment/Test handoffs:\n" + agents.wrap("the Development and Test agents", handoffs)
-           + f"\n\nDIFF (base {base[:10]}..HEAD):\n" + agents.wrap("the change's diff", diff[:60000]))
-
-    def review():
-        return agents.run_agent(agents.Run(ch, cell, "review", f"R{ch['round']}-review", wt, files),
-                                agents.REVIEW.format(header=agents.header(cell, ch)), ctx, agents.REVIEW_SCHEMA,
-                                required=("verdict", "findings"))
-
-    def validate():
-        extra = (f"\n\nTRACEABILITY MATRIX (deterministic):\n{json.dumps(matrix, indent=1)}\n\nCHECK RESULTS:\n" +
-                 "\n".join(f"- {c['name']}: {'pass' if c['ok'] else 'FAIL'}\n{c['detail'][-1500:]}" for c in chk.get("results", [])) +
-                 f"\n\nFiles changed outside the CIS impact set and plan: {creep or 'none'}")
-        return agents.run_agent(agents.Run(ch, cell, "validator", f"R{ch['round']}-validate", wt, files),
-                                agents.VALIDATE.format(header=agents.header(cell, ch)), ctx + extra,
-                                agents.VALIDATE_SCHEMA, required=("requirements",))
-
-    with ThreadPoolExecutor(2) as ex:  # verdicts are never cached; both run fresh every round
-        fr, fv = ex.submit(review), ex.submit(validate)
-        rev = schema.report(fr.result(), list_keys=("findings",))
-        val = schema.report(fv.result(), list_keys=("requirements",), str_keys=("scope_creep", "constraint_violations"))
-
-    must = {r["id"] for r in ch["cis"]["requirements"] if r.get("must", True)}
-    verdicts = {v.get("id"): v for v in val.get("requirements", []) if isinstance(v, dict)}
-    blocking = []
-    for r in matrix:
-        v = verdicts.get(r["id"], {}).get("verdict", "unverifiable")
-        if r["id"] in must and v != "met":
-            blocking.append(f"{r['id']} is {v}: {verdicts.get(r['id'], {}).get('note', 'no verdict returned')}")
-        if r["id"] in must and "no test" in r["gap"]:
-            blocking.append(f"{r['id']} has no test that names it (traceability gap)")
-    blocking += [f"constraint violated: {c}" for c in val.get("constraint_violations", []) if c]
-    findings = [f for f in rev.get("findings", []) if isinstance(f, dict)]
-    rev_block = [f for f in findings if f.get("severity") in ("blocker", "major")]
-    log(ch["id"], "review", "review", {**rev, "round": ch["round"], "findings": findings})
-    log(ch["id"], "validator", "validation", {**val, "round": ch["round"], "matrix": matrix, "blocking": blocking,
-                                              "scope_creep_files": creep})
-    audit.record("orchestrator", "review.done", ch["id"], round=ch["round"], review_blocking=len(rev_block),
-                 validator_blocking=len(blocking))
-    if rev_block or blocking:
-        _next_round(ch, f"{len(rev_block)} review finding(s) and {len(blocking)} validator block(s)")
-    else:
-        set_status(ch["id"], "await_g3", "Ready for PR approval (G3)")
-
-
-STEPS = {"intake": step_intake, "planning": step_planning, "building": step_building, "checking": step_checking,
-         "reviewing": step_reviewing}
+def step_building(ch):
+    """One build round outside the graph, the builders one after the other (kept for direct callers and tests)."""
+    from ..graph import change_graph
+    change_graph.build_round(ch)
 
 
 # ---- human gates and admin controls --------------------------------------------------------------------------
@@ -486,19 +312,67 @@ def approve_g3(cid: str, comment: str = ""):
     ch = get(cid)
     if not ch or ch["status"] != "await_g3":
         raise GateError("This change is not waiting for G3")
+    _approve_and_merge(ch, "G3", comment, {})
+
+
+def unresolved(ch) -> list[str]:
+    """What the agents had not resolved in the current round when the change stopped. A human who approves an
+    escalation overrides exactly this list, so it is shown before the decision and recorded with it."""
+    cid, rnd = ch["id"], ch["round"]
+    out = []
+    chk = latest(cid, "checks", rnd)
+    if not chk:
+        return [f"The checks did not run in round {rnd + 1}: nothing in this round was tested or reviewed"]
+    if not chk["passed"]:
+        return [f"Check failed: {c['name']}" for c in chk["results"] if not c["ok"]]
+    rev, val, sec = latest(cid, "review", rnd), latest(cid, "validation", rnd), latest(cid, "security", rnd)
+    for name, rep in (("Code Review", rev), ("Requirements Validator", val), ("Security Audit", sec)):
+        if not rep:
+            out.append(f"{name} did not finish in round {rnd + 1}")
+    out += [f"Code Review {f.get('id')} [{f.get('severity')}] {f.get('file')}:{f.get('line')} {f.get('comment')}"
+            for f in (rev or {}).get("findings", []) if f.get("severity") in ("blocker", "major")]
+    out += [f"Validator: {b}" for b in (val or {}).get("blocking", [])]
+    out += [f"Security Audit {f.get('id')} [{f.get('severity')}] {f.get('cwe', '')} {f.get('file')}:{f.get('line')} "
+            f"{f.get('comment')}" for f in (sec or {}).get("findings", []) if f.get("severity") in ("critical", "high")]
+    return out
+
+
+@_serial
+def approve_escalation(cid: str, comment: str):
+    """A human accepts the branch as it is despite what stopped the agents, and merges it. Needs a reason: it
+    overrides failed checks or blocking findings, and the override is recorded with the list of what was open."""
+    ch = get(cid)
+    if not ch or ch["status"] != "escalated":
+        raise GateError("This change is not escalated")
+    if not ch["worktree"] or not Path(ch["worktree"]).exists():
+        raise GateError("Nothing has been built yet, so there is nothing to approve. Use Retry so the change goes "
+                        "back through the plan gate")
+    if not comment.strip():
+        raise GateError("Say why it is OK to merge despite the escalation")
+    base_sha = ch["plan"].get("base_sha")
+    if base_sha and workspace.git(Path(ch["worktree"]), "rev-list", "--count", f"{base_sha}..HEAD").strip() == "0":
+        raise GateError("The branch has no committed work to merge. Request changes or retry instead")
+    _approve_and_merge(ch, "ESCALATION", comment, {"overridden": unresolved(ch)[:50], "escalation": ch["note"][:500]})
+
+
+def _approve_and_merge(ch, gate: str, comment: str, evidence: dict):
+    """Record the human's approval, then merge the branch into the cell's base branch (or leave the merge to the
+    human when their checkout is not clean on that branch). Shared by G3 and an approved escalation."""
+    cid = ch["id"]
     cell = cells.get(ch["cell"])
     repo, base = cell["repo"], cell.get("base_branch", "main")
     head = workspace.head_sha(Path(ch["worktree"]))
-    _gate(cid, "G3", "approved", comment, {"head": head, "cis_sha256": ch["cis_hash"]})
+    _gate(cid, gate, "approved", comment, {"head": head, "cis_sha256": ch["cis_hash"], **evidence})
     current = workspace.git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
     dirty = workspace.git(repo, "status", "--porcelain", "--untracked-files=no").strip()
     if current != base or dirty:
         set_status(cid, "approved", f"Approved. Merge it yourself: git -C \"{repo}\" merge --no-ff {ch['branch']}", human())
+        start(cid)  # closes the thread paused at its gate
         return
     try:
         workspace.git(repo, "-c", f"user.name={human()}", "-c", "user.email=" + f"{human()}@localhost", "merge", "--no-ff",
                       ch["branch"], "-m", f"Merge {ch['branch']}: {ch['title']}\n\nWEAVE-Change: {cid}\n"
-                      f"WEAVE-CIS: {ch['cis_hash']}\nApproved-by: {human()} (G3)")
+                      f"WEAVE-CIS: {ch['cis_hash']}\nApproved-by: {human()} ({gate})")
     except workspace.WorkspaceError as e:
         workspace.git(repo, "merge", "--abort", check=False)  # never leave the developer's checkout mid-merge
         audit.record(human(), "change.merge_failed", cid, into=base, error=str(e)[:500])
@@ -508,6 +382,7 @@ def approve_g3(cid: str, comment: str = ""):
     audit.record(human(), "change.merged", cid, into=base, sha=workspace.head_sha(repo))
     codegraph.build(cell)  # knowledge update on merge: the graph follows main
     set_status(cid, "merged", f"Merged into {base} by {human()}", human())
+    start(cid)  # closes the thread paused at its gate
 
 
 @_serial
@@ -533,6 +408,7 @@ def reject(cid: str, comment: str = ""):
         raise GateError("Nothing to reject")
     _gate(cid, ch["status"], "rejected", comment, {})
     set_status(cid, "rejected", comment or "Rejected by a human", human())
+    start(cid)  # closes a thread paused at a gate; a running one stops at its next node
 
 
 def pause(cid: str, on: bool):
