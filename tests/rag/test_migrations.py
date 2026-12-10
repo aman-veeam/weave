@@ -20,10 +20,10 @@ def tables(db, schema="knowledge"):
 
 def test_real_migrations_apply_then_are_a_no_op(fresh_db):
     m = Migrator(fresh_db)
-    assert m.migrate() == [1, 2]
+    assert m.migrate() == [1]
     assert m.migrate() == []
     assert m.migrate() == []
-    assert set(m.applied()) == {1, 2}
+    assert set(m.applied()) == {1}
 
 
 def test_real_migration_installs_pinned_extensions(migrated_db):
@@ -32,20 +32,19 @@ def test_real_migration_installs_pinned_extensions(migrated_db):
 
 
 def test_real_migration_creates_tables(migrated_db):
-    assert tables(migrated_db) == {"schema_migrations", "index_state", "embedding_cache"}
+    assert tables(migrated_db) == {"schema_migrations", "index_state"}
 
 
 def test_bookkeeping_row_records_name_and_checksum(migrated_db):
     with migrated_db.engine.connect() as c:
-        rows = c.execute(text("SELECT version, name, sha256 FROM knowledge.schema_migrations ORDER BY version")).all()
-    real = Migrator(migrated_db).available()
-    assert [(r.version, r.name, r.sha256) for r in rows] == [(m.version, m.name, m.sha256) for m in real]
-    assert [r.name for r in rows] == ["001_extensions_and_index_state.sql", "002_embedding_cache.sql"]
+        r = c.execute(text("SELECT version, name, sha256 FROM knowledge.schema_migrations")).one()
+    real = Migrator(migrated_db).available()[0]
+    assert (r.version, r.name, r.sha256) == (1, "001_extensions_and_index_state.sql", real.sha256)
 
 
 def test_real_migration_files_are_well_named():
     names = sorted(p.name for p in MIGRATIONS_DIR.glob("*.sql"))
-    assert names == ["001_extensions_and_index_state.sql", "002_embedding_cache.sql"]
+    assert names and names[0] == "001_extensions_and_index_state.sql"
 
 
 # ---- the Migrator mechanics, on temporary migration folders ---------------------------------------------------

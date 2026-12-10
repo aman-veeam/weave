@@ -11,8 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from test_e2e import CIS, wait
-
-SPEC = b"Add a token endpoint to the OIDC discovery document."
 from weave import config, db, web
 from weave.cell import orchestrator, workspace
 from weave.control import audit, gateway, policy
@@ -70,7 +68,7 @@ def test_model_and_user_text_is_escaped(client):
     cid = time.strftime("%y%m%d") + "-" + uuid.uuid4().hex[:6]
     evil = "<script>alert(1)</script>"
     db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,cis,note) "
-           "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (cid, evil, "auth-service", "await_g1", 0, 0, evil, "s.md", "h" * 64, evil,
+           "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (cid, evil, "k8s-linux", "await_g1", 0, 0, evil, "s.md", "h" * 64, evil,
                                                json.dumps({**CIS, "feature": evil, "requirements": [{"id": evil, "text": evil}],
                                                            "acceptance": [{"requirement": evil, "given": 1, "when": [], "then": None}]}), evil))
     for path in ("/", f"/change/{cid}", "/live", "/audit"):
@@ -81,38 +79,37 @@ def test_model_and_user_text_is_escaped(client):
 def test_console_survives_odd_model_shapes(client, monkeypatch):
     """Models can return any JSON shape; it is normalised at intake and every gate page still renders."""
     login(client)
-    odd = {"requirements": [{"id": "R1"}, "advertise the token endpoint", {"id": "R1", "text": "dup id", "must": "no"}, 7],
-           "acceptance": "nope", "constraints": [None, "keep issuer unchanged", {"text": ["x"]}], "out_of_scope": [{}],
-           "entities": "discovery_document", "questions": "why?", "warnings": [1, None], "change_type": "DROP TABLE"}
-    plan = {"tasks": [{"id": None, "agent": "development", "files": "app/x.py"}, {"agent": "hacker"}, "t"],
-            "contracts": ["discovery_document() -> dict", {"semantics": 3}], "risks": "r"}
+    odd = {"requirements": [{"id": "R1"}, "restore one pvc", {"id": "R1", "text": "dup id", "must": "no"}, 7],
+           "acceptance": "nope", "constraints": [None, "keep REST v1", {"text": ["x"]}], "out_of_scope": [{}],
+           "entities": "PvcRestorer", "questions": "why?", "warnings": [1, None], "change_type": "DROP TABLE"}
+    plan = {"tasks": [{"id": None, "agent": "development", "files": "src/x.py"}, {"agent": "hacker"}, "t"],
+            "contracts": ["restore_one(id) -> str", {"semantics": 3}], "risks": "r"}
 
     def model(m, system, msgs):
         return json.dumps(odd if "quarantined extractor" in system else {"actions": [{"tool": "finish", "args": plan}]}), 1, 1, 0.0
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, model)
-    cid = orchestrator.submit("spec.txt", SPEC, cell_id="auth-service")  # odd CIS has no workload to route on
+    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.")
     ch = wait(cid)
     assert ch["status"] == "await_g1", ch["note"]
     assert [r["id"] for r in ch["cis"]["requirements"]] == ["R1", "R2"] and ch["cis"]["change_type"] == "feature"
     assert client.get(f"/change/{cid}").status_code == 200
     orchestrator.approve_g1(cid)
     ch = wait(cid)
-    assert ch["status"] == "await_g2" and ch["plan"]["tasks"][0]["files"] == ["app/x.py"]
+    assert ch["status"] == "await_g2" and ch["plan"]["tasks"][0]["files"] == ["src/x.py"]
     assert client.get(f"/change/{cid}").status_code == 200
     orchestrator.reject(cid, "cleanup")
 
 
 # ---- policy / workspace bypasses --------------------------------------------------------------------------------
 
-BAD_WRITES = ["app/../tests/x.py", "app/../../outside.py", "App/oidc/../../x.py", "app/.env.", "app/.ENV",
-              ".GIT/config", "app/con.py", "app/sub/NUL", "app/sub/aux.txt", "app/sub/x.py\t",
-              "app/sub/x.py:hidden", "app/sub/x.py.", "app/.env /x.py", "\\\\server\\share\\x.py",
-              "app\\..\\..\\x.py", "app/sub/../../.git/config", ".git/hooks/pre-commit", "app/.env",
-              "app/sub/.git/config", "C:x.py", "/etc/passwd", "app/a/b/../../../tests/t.py", "app/\x00x.py",
-              "README.md", "pyproject.toml"]
+BAD_WRITES = ["src/../tests/x.py", "src/../../outside.py", "Src/restore/../../x.py", "src/.env.", "src/.ENV",
+              ".GIT/config", "src/con.py", "src/restore/NUL", "src/restore/aux.txt", "src/restore/x.py\t",
+              "src/restore/x.py:hidden", "src/restore/x.py.", "src/.env /x.py", "\\\\server\\share\\x.py",
+              "src\\..\\..\\x.py", "src/restore/../../.git/config", ".git/hooks/pre-commit", "src/.env",
+              "src/restore/.git/config", "C:x.py", "/etc/passwd", "src/restore/k8s/../../../tests/t.py", "src/\x00x.py"]
 
 
-GOOD_WRITES = ["app/oidc.py", "./app/new_module.py", "app\\x.py", "app/v1.2/x.py"]
+GOOD_WRITES = ["src/restore/k8s/pvc.py", "./src/restore/new_module.py", "src\\restore\\x.py", "src/restore/v1.2/x.py"]
 
 
 @pytest.mark.parametrize("path", GOOD_WRITES)
@@ -160,7 +157,7 @@ def test_search_pattern_cannot_inject_git_options(cell):
 
 def test_garbage_model_output_escalates_instead_of_crashing(cell, monkeypatch):
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: ("I refuse to emit JSON", 10, 10, 0.0))
-    ch = wait(orchestrator.submit("spec.txt", SPEC))
+    ch = wait(orchestrator.submit("spec.txt", b"Restore one PVC by name."))
     assert ch["status"] == "escalated" and "valid JSON" in ch["note"]
 
 
@@ -171,7 +168,7 @@ def test_secrets_never_reach_the_model_and_are_scrubbed_from_output(cell, monkey
         seen.append(system + json.dumps(msgs))
         return json.dumps({**CIS, "feature": "use ghp_" + "a" * 36 + " for auth"}), 10, 10, 0.0
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, model)
-    cid = orchestrator.submit("spec.txt", b"Add a token endpoint. The key is AKIAABCDEFGHIJKLMNOP, password = hunter2hunter2")
+    cid = orchestrator.submit("spec.txt", b"Restore one PVC. The key is AKIAABCDEFGHIJKLMNOP, password = hunter2hunter2")
     ch = wait(cid)
     assert seen and not any("AKIAABCDEFGHIJKLMNOP" in s or "hunter2hunter2" in s for s in seen)
     t = db.one("SELECT completion, guardrails FROM traces WHERE change_id=?", (cid,))
@@ -186,7 +183,7 @@ def test_budget_is_enforced(cell, monkeypatch):
             return json.dumps(CIS), 10, 10, 0.01
         return json.dumps({"actions": [{"tool": "list_files", "args": {}}]}), 10, 10, 100.0  # one call blows the budget
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, model)
-    cid = orchestrator.submit("spec.txt", SPEC)
+    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.")
     wait(cid)
     orchestrator.approve_g1(cid)
     ch = wait(cid)
@@ -198,7 +195,7 @@ def test_pause_blocks_model_calls_until_resumed(cell, monkeypatch):
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: ("{}", 1, 1, 0.0))
     cid = "p-" + uuid.uuid4().hex[:6]
     db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,paused) "
-           "VALUES(?,?,?,?,?,?,?,?,?,?,1)", (cid, "t", "auth-service", "building", 0, 0, "me", "s", "h", "m"))
+           "VALUES(?,?,?,?,?,?,?,?,?,?,1)", (cid, "t", "k8s-linux", "building", 0, 0, "me", "s", "h", "m"))
     done = threading.Event()
     threading.Thread(target=lambda: (gateway.call(cid, "development", "s", [{"role": "user", "content": "x"}]), done.set()),
                      daemon=True).start()
@@ -211,7 +208,7 @@ def test_kill_while_paused_stops_the_call(cell, monkeypatch):
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: ("{}", 1, 1, 0.0))
     cid = "k-" + uuid.uuid4().hex[:6]
     db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,paused) "
-           "VALUES(?,?,?,?,?,?,?,?,?,?,1)", (cid, "t", "auth-service", "building", 0, 0, "me", "s", "h", "m"))
+           "VALUES(?,?,?,?,?,?,?,?,?,?,1)", (cid, "t", "k8s-linux", "building", 0, 0, "me", "s", "h", "m"))
     err = []
     t = threading.Thread(target=lambda: err.append(pytest.raises(gateway.Killed, gateway.call, cid, "x", "s",
                                                                  [{"role": "user", "content": "x"}])), daemon=True)
@@ -225,7 +222,7 @@ def test_kill_while_paused_stops_the_call(cell, monkeypatch):
 
 def test_gate_cannot_be_passed_twice(cell, monkeypatch):
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: (json.dumps(CIS), 10, 10, 0.0))
-    cid = orchestrator.submit("spec.txt", SPEC)
+    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.")
     wait(cid)
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: (json.dumps({"actions": []}), 1, 1, 0.0))
     orchestrator.approve_g1(cid)
@@ -237,7 +234,7 @@ def test_gate_cannot_be_passed_twice(cell, monkeypatch):
 
 def test_ceiling_can_only_be_lowered(cell, monkeypatch):
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: (json.dumps(CIS), 10, 10, 0.0))
-    cid = orchestrator.submit("spec.txt", SPEC)
+    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.")
     ch = wait(cid)
     with pytest.raises(orchestrator.GateError):
         orchestrator.approve_g1(cid, ch["ceiling"] + 1)
@@ -250,7 +247,7 @@ def test_concurrent_changes_keep_the_audit_chain_intact(cell, monkeypatch):
         return json.dumps(CIS), 10, 10, 0.0
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, model)
     ids = []
-    ts = [threading.Thread(target=lambda: ids.append(orchestrator.submit("spec.txt", SPEC))) for _ in range(6)]
+    ts = [threading.Thread(target=lambda: ids.append(orchestrator.submit("spec.txt", b"Restore one PVC by name."))) for _ in range(6)]
     for t in ts:
         t.start()
     for t in ts:

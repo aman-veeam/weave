@@ -20,9 +20,7 @@ def search_designs(query: str, k: int = 6, doc: str | None = None) -> str:
     """Search approved design documents. Returns passages with title, section, version and commit for citation.
     Only answer from a passage that directly states the answer; if none does, say the design docs do not cover it.
     doc: optional document id from list_designs to restrict the search."""
-    from .knowledge import (
-        index,  # heavy import, loaded on first search so the MCP handshake stays fast
-    )
+    from .knowledge import index  # heavy import, loaded on first search so the MCP handshake stays fast
     hits = index.search(query, k, doc)
     if not hits:
         return ("No matching design documents. Nothing in the approved design docs answers this question. "
@@ -55,7 +53,7 @@ def get_design(doc: str) -> str:
 
 
 @mcp.tool()
-def find_code(name: str, cell: str = "auth-service") -> str:
+def find_code(name: str, cell: str = "k8s-linux") -> str:
     """Code graph: where a class, function or file is defined in a cell's repo, who calls it and which tests cover it."""
     from .cell import cells
     from .control import policy
@@ -70,37 +68,6 @@ def find_code(name: str, cell: str = "auth-service") -> str:
         tests = ", ".join(t["id"] for t in codegraph.related(cell, n["id"], "tested_by", "out")[:6] if not policy.hidden(t["file"])) or "-"
         out.append(f"{n['id']} ({n['kind']}) {n['file']}:{n['line']} @ {n['sha'][:10]}\n  called by: {callers}\n  tested by: {tests}")
     return "\n".join(out)
-
-
-_knowledge = None  # KnowledgeService, created on first use (loading the models takes a while)
-
-
-def _knowledge_service():
-    global _knowledge
-    if _knowledge is None:
-        from .control import audit
-        from .rag.service import KnowledgeService
-        from .rag.settings import PostgresSettings
-        _knowledge = KnowledgeService(PostgresSettings.from_env(), audit=audit.record)
-    return _knowledge
-
-
-@mcp.tool()
-def search_knowledge(query: str, repo: str | None = None, branch: str | None = None, source: str | None = None,
-                     k: int = 5) -> str:
-    """Search the indexed source repositories (code and docs, every indexed branch). Returns cited passages:
-    repo@branch path:lines @ commit (symbol). repo / branch narrow the search; source is "code" or "doc".
-    Answer only from passages that state the answer; if none does, say the indexed code does not cover it."""
-    from .rag.retriever import AccessContext
-    svc = _knowledge_service()
-    try:
-        hits = svc.search(query, AccessContext(caller="mcp"), repos=[repo] if repo else None,
-                          branches=[branch] if branch else None, source=source, k=max(1, min(k, 10)))
-    except ValueError as e:
-        return f"Invalid search: {e}"
-    if not hits:
-        return "No matching passages in the indexed repositories. Do not guess."
-    return svc.context(hits).text
 
 
 def serve():

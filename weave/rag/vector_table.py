@@ -1,4 +1,4 @@
-"""One knowledge table: a LlamaIndex PGVectorStore configured the way RAG-PLAN.md Appendix A.4 requires.
+"""One knowledge table: a LlamaIndex PGVectorStore configured the way RAG-PLAN.md section 4 requires.
 
 What this class fixes or adds on top of PGVectorStore 0.10.0 defaults (each one is tested):
 - passes ready-made engines, so passwords with special characters work and never pass through str(URL);
