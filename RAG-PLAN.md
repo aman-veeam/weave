@@ -421,6 +421,12 @@ real models, and `-m "not models"` skips them.
    questions; not in the repo yet), including the "not covered" cut-off that `index.py` already has
    (`MIN_SCORE`). Until then, two things to align: the audit rule (`rag.retrieve` stores up to 300 characters of
    query text; `rag.search` stores only its sha256) and the query instruction.
+8. **Measure end-to-end impact, not just retrieval.** `rag-eval` shows the right passage is found; it does not
+   show that agents produce better changes. `python -m weave rag-ablation` runs the same specs with each knowledge
+   source switched off (variants `full`, `no-code-rag`, `no-designs`, `no-graph-tools`, `none`), each in its own
+   WEAVE_HOME and policy copy, through G1 and G2 and never past G3, and reports per variant: reached G3, escalations,
+   rounds, cost, tokens and time (`weave/rag/ablation.py`). It uses real model calls, so without `--run` it only
+   prints the plan. Needs more than the one demo spec, and `--repeats 3` or more, before drawing conclusions.
 
 ---
 
