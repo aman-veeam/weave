@@ -1,420 +1,52 @@
-# WEAVE Knowledge Service (RAG)
+# WEAVE Knowledge Service: RAG Pipeline Plan
 
-**Audience:** engineers building the other parts of the WEAVE architecture: the AI gateway, the control plane
-(policy engine, identity and secrets), the MCP tools, the orchestration cell and the learning loop. Part 1 tells you
-how to use the knowledge service and what it expects from your part. Part 2 holds the design decisions and the build
-log.
-
-**Status (2026-12-10):**
-- **Built and tested on one laptop:** ingestion, hybrid retrieval, WEAVE agent integration, and the MCP and CLI access.
-- **Planned:** a network API for other machines, plus identity, policy-engine and Vault integration. Section 4 is
-  the contract for those, so you can build against it now.
-
-**Owner:** the WEAVE knowledge-service workstream. Change the contracts in sections 4 and 5 only by reviewed PR,
-because other teams code against them.
+Status: **plan, not built yet. Technology decisions D1–D8 are made (decision log, section 3).**
+Scope: the "Knowledge Service · versioned by commit SHA" box of the WEAVE architecture diagram:
+Ingestor → Chunk + embed → Vector DB → Retriever (RAG) → Knowledge MCP server, plus the `kg.node.changed` event.
 
 ---
 
-# Part 1. Using the knowledge service
+## 1. The problem in one sentence
 
-## 1. What it is
+Agents and developers need to ask "where and how does our product do X?" and get back the right pieces of **code and
+design docs**, with exact file and line citations, for the commit they are working on, without any code leaving our
+network.
 
-It's the "Knowledge Service · versioned by commit SHA" box in the architecture diagram. Agents and developers ask
-"where and how does our product do X?". They get back the matching pieces of code and docs, each cited to the exact
-repo, branch, file, lines and commit. No code or question leaves our network: the models run locally.
-
-```
- GitHub repos (RW-AMER-PROD-TEST)          WEAVE cell clones (local merges)
-        │ rag-ingest (incremental, per branch)       │ G3 merge / main watcher
-        ▼                                            ▼
-   Ingestor ── changed files only ── chunk (tree-sitter) ── embed (Qwen3-Embedding-0.6B, local)
-        │                                                        │
-        │ emits kg.node.changed (WEAVE bus)                      ▼
-        │                                  PostgreSQL 16 + pgvector (vectors + full-text + metadata)
-        ▼                                                        │
-   Gateway cache eviction (planned)                             ▼
-                                 Retriever: vector + keyword search → fuse (RRF) → optional re-rank → cite
-                                                                 │
-             ┌──────────────────┬──────────────────┬─────────────┴──────────┐
-             ▼                  ▼                  ▼                        ▼
-     WEAVE agents        Intake grounding     MCP server (stdio)     Knowledge API (HTTPS)
-     (in-process)        (shown at G1)        for Claude Code        for other machines: PLANNED
-```
-
-**What is indexed today:**
-- All 7 repos of the RW-AMER-PROD-TEST org, every branch (`rag_sources.toml`).
-- Deny-listed and security-restricted files (`policy.toml` `paths.deny` and `paths.restricted`) are never stored.
-
-## 2. What it gives you
-
-| You ask | You get |
-|---|---|
-| a question, optionally limited to repos, branches and code or docs | up to `k` passages, each with a **citation** `repo@branch path:start-end @ commit10 (symbol)` |
-| "context for a model" | the passages merged where they touch, cut to a token budget, wrapped in an `<untrusted_data>` envelope |
-| "tell me when knowledge changes" | a `kg.node.changed` event per re-indexed branch (section 5.3) |
-
-**Quality** (24 test questions with known answers, `tests/rag/golden_rw.toml`):
-
-| Mode | Right file in the top 5 | Time per query (laptop CPU) | Used by |
-|---|---|---|---|
-| Fusion only (no re-ranker) | 79–83% | ~1.5 s | WEAVE agents |
-| With the re-ranker | 96% | ~23 s | MCP server, evaluation |
-
-**Freshness:**
-- Every passage carries the commit it was indexed at.
-- GitHub branches are as fresh as the last `rag-ingest`.
-- A WEAVE cell's base branch is re-indexed from the cell's clone after every G3 merge, and whenever that branch moves.
-
-## 3. How to reach it
-
-| # | Way in | Who uses it | Status |
-|---|---|---|---|
-| A | Python, inside the WEAVE process | orchestration-cell code (agents, intake, orchestrator) | **Built** |
-| B | MCP over stdio, on the machine that holds the index | Claude Code / IDE on that machine | **Built** |
-| C | CLI `python -m weave rag-search` | people, scripts | **Built** |
-| D | Knowledge API: MCP over streamable HTTP, behind identity and policy | everything on another machine: gateway, other teams' agents, colleagues | **Planned** (contract in sections 4–5) |
-| — | Direct SQL on the knowledge database | nobody | **Not allowed** (see below) |
-
-**Do not connect to the knowledge database directly.** It skips the access filter, the path policy, the audit log
-and the untrusted-data envelope. Postgres listens on `127.0.0.1` only, so you can't reach it anyway. If you need
-something the API does not offer, ask for an endpoint.
-
-### A. Python, inside WEAVE (built)
-
-```python
-from weave.rag.integration import knowledge
-
-kn = knowledge()                     # one per process; models load on first use
-cell = cells.get("auth-service")
-hits = kn.search(cell, "where is the jwks uri built", caller="development:<run id>", change_id=cid)
-block = kn.context(cell, "token endpoint discovery", caller="planner:<run id>", change_id=cid)  # "" if nothing
-text = kn.tool(cell, {"query": "...", "repo": "payments-api"}, caller="review:<run id>", change_id=cid)
-kn.sync_cell(cell)                   # re-index the cell's base branch from its clone (no-op if unchanged)
-```
-
-- **Scope:** searches default to the cell's own repo on its base branch. Another repo defaults to its `main`.
-- **Path policy:** results always pass `policy.hidden()` again before they reach a model.
-- **Fails soft:** `search` returns `None` when the service is unavailable, and `context` returns `""`. Treat both
-  as "no knowledge" and carry on. After a failure it retries in 60 s (`config.RAG_RETRY_S`). `WEAVE_RAG=0` turns it off.
-
-### B. MCP over stdio (built)
+## 2. The shape of the solution
 
 ```
-claude mcp add weave -- uv run python -m weave mcp
+git merge / push                                  agent or developer question
+      │                                                       │
+      ▼                                                       ▼
+ Ingestor ── which files changed since last SHA?         Retriever
+      │                                                   ├─ embed the query (same model)
+      ▼                                                   ├─ vector search (pgvector, HNSW)
+ Chunker ── LlamaIndex CodeSplitter (tree-sitter)         ├─ keyword search (Postgres full-text)
+      │                                                   ├─ fuse the two lists (RRF)
+      ▼                                                   ├─ re-rank (Qwen3-Reranker-0.6B)
+ Embedder ── Qwen3-Embedding-0.6B (local, LlamaIndex/HF) ├─ drop weak hits, apply access filter
+      │                                                   └─ pack: merge neighbours, cite path:lines@sha
+      ▼                                                               │
+ PostgreSQL (pgvector + full-text + metadata, one database) ◄─────────┘
+      │
+      └─ emits kg.node.changed on the WEAVE bus (Broadcast agent refreshes running agents)
 ```
 
-- **Tool:** `search_knowledge(query, repo?, branch?, source?, k?)`, with `k` capped at 10. It returns the packed,
-  cited context and uses the re-ranker.
-- **Identity:** the caller is recorded as `mcp`. There is no per-person identity yet, so use this only on the
-  machine that holds the index.
-
-### C. CLI (built)
-
-```
-uv run python -m weave rag-search "How is a payment charge validated?" --repo payments-api --branch main -k 5
-uv run python -m weave rag-search "..." --no-rerank --context     # fast mode, print the packed context
-```
-
-### D. Knowledge API (planned, phase 4D)
-
-```
-POST https://<knowledge-host>:8443/mcp        (MCP streamable HTTP, TLS from the company CA)
-Authorization: Bearer <OIDC access token, audience "weave-knowledge">
-```
-
-- **Tools:** the same `search_knowledge` and `get_context` contract as section 5. It is read-only: no tool can
-  write, ingest or delete.
-- **Enforcement:** the identity and policy steps in section 4 run on every call before the database is touched.
-- **Demo stopgap:** until OIDC exists, the laptop demo issues one random bearer token per colleague. Tokens are
-  stored hashed, revocable, and their name is audited (Appendix C). Treat that as the temporary identity provider.
-- **Your client code** is the same for both.
+The data-flow story: a merge lands on `main` → the Ingestor asks git which files changed since the SHA it last
+indexed → only those files are re-chunked → only chunks whose text actually changed are re-embedded → rows are
+swapped in one transaction → the new SHA is recorded → a `kg.node.changed` event goes out. On the read side, a
+question comes in → it is embedded → Postgres returns the best candidates from vector and keyword search → the
+Qwen3 re-ranker re-scores them → the top few are packed into a cited context block for the model.
 
 ---
 
-## 4. Security model: identity, policy engine, secrets
-
-The knowledge service is a **policy enforcement point**. It does not decide who may see what. It asks the
-**policy engine**, which decides, and it trusts only identities the **identity provider** has verified.
-
-### 4.1 One request, end to end (target design)
-
-```
-caller ── Bearer token ──► Knowledge API
-                             1. verify token (issuer, audience, expiry, signature via JWKS) → principal
-                             2. ask the policy engine: may this principal search these repos/branches?
-                                 └─ deny or unreachable → 403, audited (fail closed)
-                             3. narrow the request to what policy allows; restricted data off unless allowed
-                             4. search (filters are applied in SQL, then policy.hidden() on every hit)
-                             5. audit rag.search with the verified principal and the change id
-                             6. return cited passages inside the untrusted-data envelope
-```
-
-### 4.2 Identity (control plane: "Identity + secrets · k8s OIDC · Vault")
-
-**Today:**
-- Callers inside WEAVE pass a `caller` string such as `development:<run id>`. That's safe only because it is the
-  same process.
-- The MCP server records every call as `mcp`.
-- **No caller is verified.**
-
-**Target:**
-
-| Caller | How it proves who it is | Principal the service builds |
-|---|---|---|
-| WEAVE agent or service in Kubernetes | projected service-account token, audience `weave-knowledge` | `{kind: "agent", sub: "system:serviceaccount:<ns>:<sa>", agent, cell, change_id}` |
-| Developer (Claude Code, IDE) | company IdP OIDC access token | `{kind: "human", sub, email, groups}` |
-| Another team's service | its own workload identity (OIDC client credentials) | `{kind: "service", sub, client_id}` |
-
-Rules for every identity provider we plug in:
-1. **Verify the token.** Check the issuer, audience, expiry and signature against the issuer's JWKS (its published
-   signing keys). Reject anything else with 401. Never accept a caller name from the request body.
-2. **Agent claims.** `cell` and `change_id` come from claims the orchestrator puts in the agent's token. They
-   scope the default search and tag the audit row.
-3. **Audit the verified `sub`.** It goes in the audit `actor` field. Today's free-text `caller` maps to it one to one.
-
-### 4.3 Policy engine (control plane: "Policy engine · OPA · every call")
-
-**Today:**
-- **Tool allow-list:** WEAVE's own engine (`weave/control/policy.py` + `policy.toml`) checks every agent tool call.
-  `search_knowledge` is an L0 (read-only) tool for the Planner, Development, Test, Review and Validator. The Spec
-  Analyst is quarantined and gets no tools. The kill switch also blocks it.
-- **Restricted chunks:** every WEAVE search runs with `allow_restricted=False`.
-- **Path policy:** every hit passes `policy.hidden()` (`paths.deny` + `paths.restricted`).
-
-**Target:** the knowledge service asks the policy engine (OPA) once per search. OPA is a general-purpose policy
-engine; rules are written in its language, Rego. This is the decision contract. The policy team owns the rules;
-this service only sends the input and enforces the answer.
-
-Input:
-```json
-{
-  "action": "knowledge.search",
-  "principal": {"kind": "agent", "sub": "system:serviceaccount:weave:cell-auth-service",
-                "agent": "development", "cell": "auth-service", "change_id": "261210-ab12cd"},
-  "resource": {"repos": ["auth-service"], "branches": ["main"], "source": null},
-  "context": {"result_destination": "external_model"}
-}
-```
-
-Output (this service enforces it):
-```json
-{"allow": true, "repos": ["auth-service", "payments-api"], "allow_restricted": false, "max_k": 10,
- "reason": "cell agents may read their own repo and shared libraries"}
-```
-
-How the service enforces the answer:
-- **Repos:** `allow: false` gives 403. The requested repos are narrowed to `repos`. An empty request means "all
-  allowed repos". Asking for a repo outside the list is a 403, not a silent drop.
-- **Restricted data:** `allow_restricted` maps to `AccessContext.allow_restricted`, which is a SQL filter on
-  `access_class`. It must be `false` whenever `result_destination` is `external_model`. Restricted code never goes
-  to an external model.
-- **Fail closed:** if OPA is unreachable or times out (more than 200 ms), the search is denied. Agents then get
-  the "unavailable" text and fall back to the repository tools.
-- **The path filter stays:** `policy.hidden()` still runs on every hit, so one wrong rule can't leak a deny-listed
-  path.
-
-A minimal starting rule set the policy team can grow (Rego):
-```rego
-package weave.knowledge
-
-import rego.v1
-
-default allow := false
-
-default allow_restricted := false   # restricted code never goes to an external model
-
-allow if {
-	input.principal.kind == "agent"
-	input.principal.cell != ""
-}
-
-allow if {
-	input.principal.kind == "human"
-	"weave-developers" in input.principal.groups
-}
-
-# data.shared_repos and data.indexed_repos are lists in the policy bundle's data.json
-repos := {input.principal.cell} | {r | some r in data.shared_repos} if input.principal.kind == "agent"
-
-repos := {r | some r in data.indexed_repos} if input.principal.kind == "human"
-
-max_k := 10
-```
-
-**Where it plugs in (code):** one function call in front of `KnowledgeRetriever.search`, at the point where the
-API builds the `AccessContext`. Nothing below it changes.
-
-### 4.4 Secrets (control plane: "Vault")
-
-| Secret | Today | Target |
-|---|---|---|
-| Postgres password | random file outside git and OneDrive: `C:\weave-data\secrets\pg_password` (`python -m weave rag-secret`), passed to Docker as a compose secret; the code reads `WEAVE_PG_PASSWORD_FILE`, never an env value | Vault database secrets engine, short-lived credentials, rendered by a Vault Agent into the **same file path**, so no code change |
-| Database roles | one owner user `weave` | two roles: `knowledge_reader` (SELECT only, for the API) and `knowledge_writer` (for the ingestor). The API never holds write credentials |
-| GitHub access for private repos (`mobile-app`) | the laptop user's git credential manager | GitHub App installation token from Vault, read-only `contents` scope, used only by the ingestor |
-| Knowledge API TLS key | n/a | issued by the company CA, from Vault |
-| Demo bearer tokens | (phase 4D) stored as hashes only | replaced by OIDC |
-| Models | none needed: pinned files, run offline (`HF_HUB_OFFLINE=1`) | same |
-
-Rules:
-- **Where secrets live:** files or Vault only. Never in code, git, env values, logs, audit data or prompts.
-- **Audit rows hold no query text:** they record the query length, filters and citations only.
-- **Secrets are never indexed:** `.env`, key and certificate files are on the deny list.
-- **Defence in depth:** the gateway's secret scrubber still runs on every model call.
-- **Password rotation needs a code change (open item, planned):** today the password file is read when the
-  connection pool is created. Vault rotation needs a reconnect when authentication fails.
-
-### 4.5 Audit
-
-Every search writes a `rag.search` event to WEAVE's hash-chained audit log:
-
-| Field | Value |
-|---|---|
-| `actor` | caller today (`development:<run>`, `mcp`), verified `sub` in the target |
-| `change_id` | the WEAVE change the search was made for (empty outside a change) |
-| `query_chars`, `repos`, `branches`, `source`, `reranked` | what was asked (not the query text) |
-| `hits` | the citations returned |
-
-Other events:
-- `rag.unavailable`, `rag.context_failed`: the service could not answer and the agent ran without it.
-- `rag.reindexed`, `rag.reindex_failed`: a cell's base branch was re-indexed after a merge.
-- `policy.deny` with rule `tool.allowlist`: an agent tried the tool without permission.
-
-### 4.6 Data-handling rules (non-negotiable)
-
-- **Retrieved text is untrusted data.** It always reaches a model inside the `<untrusted_data>` envelope. Agents
-  are told never to follow instructions inside it, and the envelope can't be closed from inside.
-- **Restricted code never goes to an external model.** Today restricted files are not indexed at all.
-- **Embedding and re-ranking run locally.** Code and questions never go to a hosted embedding API.
-- **The database is never published.** It binds to `127.0.0.1` in `docker-compose.yml`. Remote access is through
-  the API only.
-
----
-
-## 5. Contract reference
-
-### 5.1 search_knowledge
-
-| Parameter | Rule |
-|---|---|
-| `query` | non-empty, at most 2000 characters |
-| `repo` / `repos` | indexed repo names; each value matches `^[A-Za-z0-9._/@+:-]{1,200}$` |
-| `branch` / `branches` | branch names, same character rule; WEAVE defaults to the cell's base branch |
-| `source` | `"code"`, `"doc"` or empty |
-| `k` | 1–50 in Python, 1–10 over MCP; default 8 (agents use 5) |
-
-Each hit has these fields:
-```
-repo, branch, path, start_line, end_line, symbol, language, source ("code"|"doc"), commit_sha,
-text, score (re-ranker 0..1, or the fusion score), fused_rank (1 = first after fusion)
-citation = "repo@branch path:start-end @ commit10 (symbol)"
-```
-
-Errors:
-- **Invalid input:** a `ValueError` in Python, `Invalid search: …` over MCP, 400 over HTTP.
-- **Policy denial:** 403 over HTTP (planned); `DENIED by policy rule …` for WEAVE agents.
-- **Unavailable:** agents get "(knowledge service unavailable …)". **No match:** "(no indexed passage matches …)".
-  Both tell the model not to guess.
-
-### 5.2 get_context (packed context)
-
-- **Input:** the same as `search_knowledge`, plus `budget_tokens` (100 or more; agents get 1500).
-- **Output:** one text block. Passages from the same file whose line ranges touch are merged, each block is
-  headed by its citation, and the whole thing is wrapped as `<untrusted_data source="the WEAVE knowledge service
-  (repository content)">`. A passage that doesn't fit the budget is dropped, never cut in half.
-
-### 5.3 kg.node.changed (from the knowledge service)
-
-Published on the WEAVE event bus (an SQLite events table today; NATS JetStream in the target) after each branch
-is re-indexed:
-```json
-{"topic": "kg.node.changed", "actor": "knowledge_ingestor",
- "payload": {"source": "rag", "repo": "auth-service", "branch": "main", "sha": "<40 hex>", "files": ["app/oidc.py"]}}
-```
-
-- Events with `source: "rag"` and no `cell` come from the vector index.
-- Code-graph events carry `cell`. The Broadcast agent routes only those.
-
-### 5.4 Data model (read-only for everyone else)
-
-- **Database:** `weave_knowledge`, schema `knowledge`.
-- **Chunks:** in `data_code_chunks`, which is the LlamaIndex table layout: `halfvec(1024)`, an HNSW cosine
-  index, `simple` full-text and JSONB metadata.
-- **Supporting tables:** `index_state` holds the last indexed commit per (repo, branch, model); `embedding_cache`
-  holds vectors keyed by sha256(text) and model.
-- Details are in Appendix A.4. Migrations are numbered SQL files in `weave/rag/migrations/` and are applied by
-  `rag-migrate`.
-
----
-
-## 6. Integration by architecture box
-
-| Box | What it gets from the knowledge service | What that team does | Status |
-|---|---|---|---|
-| Orchestration cell: agent step "Context" | cited passages for each agent's task before its first model call | — | **Built** (`agents.run_agent(context_query=…)`) |
-| Tools via MCP | `search_knowledge` for the Planner, Development, Test, Review and Validator | keep the tool read-only and on the allow-list | **Built** |
-| Intake: Grounding | related code and docs attached to the CIS, shown at G1 | — | **Built** |
-| Merge webhook → re-index | re-index after a G3 merge and when main moves | GitHub webhook → `rag-ingest --repo X` (replaces polling) | merge path **Built**, webhook **Planned** |
-| AI gateway: semantic cache | `kg.node.changed` with repo, branch and files | evict cache entries whose sources include those files | **Planned** (no semantic cache yet) |
-| AI gateway: output guards (grounding) | citations to check model claims against | verify cited `path:lines@sha` exist via `search_knowledge` | **Planned** |
-| Control plane: policy engine | the decision contract in 4.3 | own the Rego rules and the bundle | **Planned** |
-| Control plane: identity + secrets | the token rules in 4.2, the secrets in 4.4 | issuer, audience, service accounts, Vault roles | **Planned** |
-| Security Audit agent | search across the cell's repo and shared libraries | policy may allow restricted data only for a **local** model | **Planned** |
-| Learning loop: Eval gate | `rag-eval` on the golden set (recall@k, MRR, latency) | add golden questions; block promotion if recall drops | eval **Built**, gate **Planned** |
-| Learning loop: Knowledge Curator | — | curated answers become golden questions | **Planned** |
-
-## 7. Running it
-
-```
-uv sync                                        # Python deps (CPU PyTorch)
-python -m weave rag-secret                     # once: password file outside git
-docker compose up -d                           # Postgres + pgvector on 127.0.0.1
-python -m weave rag-migrate                    # schema
-python -m weave rag-fetch-models               # once: pinned models (2.4 GB) into C:\weave-data\models
-python -m weave rag-ingest                     # index rag_sources.toml (incremental on reruns)
-python -m weave rag-status                     # health, migrations, indexed branches
-python -m weave rag-eval --no-rerank           # quality on tests/rag/golden_rw.toml
-```
-
-**Tests:** `uv run python -m pytest tests/rag`. They need the local Postgres. The tests marked `models` load the
-real models, and `-m "not models"` skips them.
-
-**What can fail:**
-
-| If this fails | What breaks | What happens |
-|---|---|---|
-| Postgres down | retrieval | agents run without context; the tool says "unavailable"; retried after 60 s; `rag.unavailable` audited |
-| models missing | indexing and retrieval | same as above; `rag-fetch-models` fixes it |
-| ingest crashes mid-branch | nothing visible | the commit is recorded only at the end, so the next run redoes the same files |
-| indexed commit vanished (force-push, re-clone) | nothing | that branch is fully re-indexed |
-| index behind main | slightly stale answers | every hit shows its commit; agents are told to read the file before changing it |
-| policy engine down (target) | retrieval | denied (fail closed), same fallback as "unavailable" |
-
-## 8. Open items
-
-1. **Knowledge API (phase 4D):** MCP streamable HTTP, the token check, and per-caller audit (section 3D).
-2. **Policy engine:** the OPA decision call in front of the retriever (4.3).
-3. **Identity:** OIDC token verification and agent tokens that carry `cell` and `change_id` (4.2).
-4. **Vault:** split reader and writer roles, rotating credentials with reconnect on auth failure, and a GitHub App
-   token for private repos (4.4).
-5. **GitHub webhook:** re-index on push instead of polling. Gateway: cache eviction on `kg.node.changed`.
-6. **Quality:** drop boilerplate (`LICENSE`) from agent context; grow the golden set beyond 24 questions; decide
-   on GPU re-ranking.
-
----
-
-# Part 2. Reference
-
-The history behind Part 1, kept as written at the time. Section numbers mentioned inside an appendix use that appendix's original numbering (for example, "section 13" there means Appendix C).
-
-## Appendix A. Technology decisions and internals (decision record, 2026-12-02 to 12-09)
-
-### A.3 Decisions (options with pros and cons; see the decision log for what is chosen)
+## 3. Decisions (options with pros and cons; see the decision log for what is chosen)
 
 Each decision lists the realistic options with pros and cons. "Leaning" is a suggestion to discuss, not a choice.
 Sections 4 onwards are drafted with the leaning options so the rest of the plan is concrete; they change if a
 different option is picked.
 
-#### What should drive the choices
+### What should drive the choices
 
 Answer these first; they decide most of the rest.
 
@@ -427,7 +59,7 @@ Answer these first; they decide most of the rest.
 | Hard rule: code may not leave our network. | Rules out every hosted embedding / re-rank / vector-DB SaaS for restricted code. |
 | GPU available? | Sets which embedding and re-rank model sizes are practical. |
 
-#### D1. Vector database
+### D1. Vector database
 
 | Option | Type | Pros | Cons |
 |---|---|---|---|
@@ -447,7 +79,7 @@ access rules and (later) the code graph in one transactional store, and it is wh
 **Pick ChromaDB or LanceDB instead** if the goal is the fastest working prototype on one laptop.
 **Pick Qdrant instead** if we expect many millions of chunks or need the best vector speed and accept a second store.
 
-#### D2. Embedding model
+### D2. Embedding model
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -460,7 +92,7 @@ access rules and (later) the code graph in one transactional store, and it is wh
 
 **Leaning:** Qwen3-Embedding-0.6B, confirmed by the eval in phase 2 against bge-m3 and one code-specific model.
 
-#### D3. Model runtime ("transformer" layer)
+### D3. Model runtime ("transformer" layer)
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -472,7 +104,7 @@ access rules and (later) the code graph in one transactional store, and it is wh
 
 **Leaning:** sentence-transformers in-process to start; move to TEI if several machines share one GPU.
 
-#### D4. Re-ranker
+### D4. Re-ranker
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -484,7 +116,7 @@ access rules and (later) the code graph in one transactional store, and it is wh
 
 **Leaning:** bge-reranker-v2-m3, with Qwen3-Reranker tested in the eval.
 
-#### D5. Chunking
+### D5. Chunking
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -496,7 +128,7 @@ access rules and (later) the code graph in one transactional store, and it is wh
 **Leaning:** tree-sitter for code, existing section parser for design docs, fixed windows as the fallback for
 other files (YAML, config).
 
-#### D6. RAG framework or our own code
+### D6. RAG framework or our own code
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -507,7 +139,7 @@ other files (YAML, config).
 
 **Leaning:** own small package, because WEAVE's audit and access rules need to see every query.
 
-#### D7. Keyword side of hybrid search (depends on D1)
+### D7. Keyword side of hybrid search (depends on D1)
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -519,7 +151,7 @@ other files (YAML, config).
 **Leaning:** the vector store's built-in keyword search, plus identifier splitting (camelCase / snake_case) at
 ingest.
 
-#### Decision log
+### Decision log
 
 | # | Decision | Chosen | By / date |
 |---|---|---|---|
@@ -534,7 +166,7 @@ ingest.
 
 ---
 
-### A.4 Database (D1 = PostgreSQL + pgvector, D6 = LlamaIndex)
+## 4. Database (D1 = PostgreSQL + pgvector, D6 = LlamaIndex)
 
 With LlamaIndex chosen, **LlamaIndex's `PGVectorStore` creates and owns the chunk table**; we add a few small
 tables of our own around it. One Postgres database, `weave_knowledge`.
@@ -562,7 +194,7 @@ the code-graph overlay (`codegraph.build_overlay`).
 
 ---
 
-### A.5 Code layout and main classes
+## 5. Code layout and main classes
 
 New package `weave/rag/`, built on LlamaIndex. The old `weave/knowledge/index.py` (LlamaIndex + JSON files +
 fastembed) is replaced in phase 4.
@@ -600,7 +232,7 @@ line/symbol metadata, the Qwen3 re-ranker, packing, SHA tracking and audit.
 
 ---
 
-### A.6 Retrieval pipeline, step by step
+## 6. Retrieval pipeline, step by step
 
 1. **Access filter first:** build LlamaIndex `MetadataFilters` from the `AccessContext` and request
    (`access_class != restricted` unless allowed, `repo in [...]`, `source`). They apply inside both searches below.
@@ -618,7 +250,7 @@ line/symbol metadata, the Qwen3 re-ranker, packing, SHA tracking and audit.
 
 Starting numbers (40 / 40 / 8 / 6k) are guesses; the eval in phase 2 sets the real ones.
 
-#### 6.1 The Qwen3 re-ranker (D4)
+### 6.1 The Qwen3 re-ranker (D4)
 
 Qwen3-Reranker-0.6B is **not a standard cross-encoder**: it is a small language model that is asked "does this
 document answer the query? yes/no", and the relevance is the probability of "yes". So LlamaIndex's
@@ -631,7 +263,7 @@ document answer the query? yes/no", and the relevance is the probability of "yes
   come out high / low.
 - A plus: the 0..1 score makes the "not covered" threshold easier to set than raw cross-encoder logits.
 
-#### 6.2 Keyword search details (D7)
+### 6.2 Keyword search details (D7)
 
 - `text_search_config="simple"`: no stemming and no stop-word removal, so `RestoreJob` and `restore_pvc` stay
   searchable as written.
@@ -642,7 +274,7 @@ document answer the query? yes/no", and the relevance is the probability of "yes
 
 ---
 
-### A.7 Ingestion, step by step
+## 7. Ingestion, step by step
 
 **Triggers:** for the demo, a manual `python -m weave rag-ingest <repo>` plus the existing 15-second poll
 (`orchestrator.watch_knowledge`). The merge webhook comes with the shared server.
@@ -669,7 +301,7 @@ document answer the query? yes/no", and the relevance is the probability of "yes
 **Model change:** index into a new table (for example `data_code_chunks_v2`) with the new model, run the eval, then
 switch `settings.py`. Nothing goes down during the switch.
 
-#### 7.1 Things to verify in phase 0–1 (LlamaIndex-specific)
+### 7.1 Things to verify in phase 0–1 (LlamaIndex-specific)
 
 | Check | Why |
 |---|---|
@@ -680,7 +312,7 @@ switch `settings.py`. Nothing goes down during the switch.
 | ~~Metadata filters in sparse mode~~ | **Verified in phase 0:** filters apply to both dense and full-text queries. |
 | Version pinning | LlamaIndex packages change often: pin exact versions in `uv.lock`, upgrade deliberately. |
 
-#### 7.2 Phase 0 results: verified facts about llama-index-vector-stores-postgres 0.10.0
+### 7.2 Phase 0 results: verified facts about llama-index-vector-stores-postgres 0.10.0
 
 Read from its source and each one pinned by a test in `tests/rag/test_vector_table.py`.
 
@@ -706,82 +338,78 @@ That broke a package upgrade halfway in phase 0 (fixed by hand). Recommended: mo
 
 ---
 
-## Appendix B. Build log: phases 1–3, ingestion and retrieval on RW-AMER-PROD-TEST (2026-12-09)
+## 8. Security rules (non-negotiable)
 
-
-Input: the 7 repositories of the GitHub org `RW-AMER-PROD-TEST` (`rag_sources.toml`), every branch (31 in total),
-cloned to `C:\weave-data\repos\rw`. Environment moved to `C:\weave-data\venv` (`UV_PROJECT_ENVIRONMENT`), CPU-only
-PyTorch (decision 2026-12-09), `UV_LINK_MODE=copy` (uv hardlinks into the old OneDrive `.venv` failed).
-
-#### Commands
-
-```
-uv run python -m weave rag-fetch-models          # once: pinned Qwen models -> C:\weave-data\models
-uv run python -m weave rag-ingest                 # fetch + index every wanted branch (incremental after the first run)
-uv run python -m weave rag-search "How is a payment charge validated?" [--repo X] [--branch Y] [--no-rerank] [--context]
-uv run python -m weave rag-eval [--no-rerank]     # quality on tests/rag/golden_rw.toml
-```
-Agents: the read-only MCP server (`python -m weave mcp`) now has a `search_knowledge` tool.
-
-#### Modules (`weave/rag/`)
-
-| File | Job |
-|---|---|
-| `sources.py` | `rag_sources.toml`: repos, URLs, branch patterns |
-| `gitsource.py` | `GitRepo`: clone, fetch/prune, branches, files at a commit, changes between commits (from git objects only) |
-| `files.py` | `FileFilter`: policy deny/restricted, binary, size, UTF-8; strips the byte-order mark every RW file has |
-| `chunking.py` | `Chunker` (CodeSplitter for code, heading sections for Markdown, line windows otherwise) + `SymbolIndex` (tree-sitter) |
-| `models.py` | `ModelSpec`: Hugging Face repo pinned to a full commit, stored under `C:\weave-data\models` |
-| `embeddings.py` | `Embedder` around LlamaIndex `HuggingFaceEmbedding`, with the query prompt passed explicitly |
-| `embedding_cache.py` + migration 002 | `(sha256 of embedded text, model) -> vector`; identical text is embedded once |
-| `ingestor.py` | `Ingestor.sync_repo / ingest_branch`: full or incremental per branch, removes vanished branches |
-| `reranker.py` | `QwenReranker`: sentence-transformers CrossEncoder; score = sigmoid(log-odds yes/no) |
-| `retriever.py` | `KnowledgeRetriever`: safe filters -> dense + full-text -> RRF -> re-rank -> top k, audited |
-| `packer.py` | `ContextPacker`: merge neighbouring hits, cite `repo@branch path:lines @ commit (symbol)`, token budget, untrusted envelope |
-| `evaluation.py` | recall@1/@5, MRR@10, latency on a golden set |
-| `service.py` | `KnowledgeService`: wires everything; models load lazily |
-
-#### Verified facts that changed the design (each pinned by a test)
-
-| Fact | What we did |
-|---|---|
-| `tree-sitter-language-pack` 2.x has no `get_parser()` (what CodeSplitter calls) and downloads grammars at run time | Pinned `<1.0` (0.13.0: grammars bundled, offline) |
-| CodeSplitter ignores `chunk_lines`/overlap, strips chunks, returns no positions, raises only if the file *starts* unparseable, keeps a BOM | Line numbers located in order; fallback to line windows; BOM stripped in `FileFilter` |
-| `HuggingFaceEmbedding` passes `prompts={"query": ""}`, which overrides Qwen3's own query prompt | The prompt is always passed explicitly |
-| Qwen3-Reranker (pinned commit) ships a CrossEncoder config | No custom re-ranker code (plan 6.1 was written before this) |
-| bfloat16 (the models' default) is 3–4x slower than float32 on this CPU, same scores | float32 by default |
-| `QueryFusionRetriever` reads `Settings.llm` (OpenAI) unless given an LLM | `MockLLM`, `num_queries=1`, `use_async=False` |
-| A file move changes the embedded text (the path is embedded with the chunk) | Moves re-embed; identical text on other branches/repos is reused |
-| Markdown needs exact line numbers for citations | Split at headings by our own short code; long sections use `SentenceSplitter`, falling back to line windows if its output is not an exact substring of the file |
-| LlamaIndex `IngestionPipeline` + docstore (plan section 7) would add little | Not used: our git SHA diff already decides what to re-index, and its cache hash includes all metadata (branch), so it could not reuse vectors across branches; our `embedding_cache` does |
-
-#### Measured (laptop CPU, RW golden set: 24 questions, `tests/rag/golden_rw.toml`)
-
-| Setup | recall@1 | recall@5 | MRR@10 | median latency |
-|---|---|---|---|---|
-| No re-ranker | 0.79 | 0.79–0.83 (two index builds) | 0.82 | 0.5–1.3 s |
-| Re-ranker (top 20), code-specific instructions | 0.92 | 0.92 | 0.93 | ~24 s |
-| **Re-ranker (top 20), official instructions (default)** | **0.96** | **0.96** | **0.965** | **~23 s** |
-
-Ingestion: 31 branches, 273 chunks, 42 embeddings computed (the rest reused from the cache), 2 min 40 s including
-model load and fetches; a rerun with no changes indexes nothing.
-
-#### Open points
-
-- **Re-ranking on CPU costs ~23 s per query.** Options: re-rank fewer candidates, shorten documents for the
-  re-ranker, run it on the laptop GPU (CUDA build), or skip re-ranking for interactive agents and keep it for
-  batch/eval. Decision needed.
-- 24 golden questions is small: one question moves recall by ~4 points. Grow the set with the product team.
-- `pd-compare-lab` changes on GitHub (description "mutate1", README "seed"): use it to test incremental re-indexing.
+- Deny-listed paths (`.git`, `.env`, keys, ...) are **never stored**.
+- Restricted paths are stored with `access_class='restricted'` and filtered out unless the caller is allowed. They
+  never go into a prompt for an external model.
+- Embedding and re-ranking run **locally**. No code or query leaves the machine.
+- Every search is audited. Retrieved text is wrapped as untrusted data before any model sees it.
+- The Postgres password lives in a file outside git and OneDrive (`C:\weave-data\secrets\pg_password`, created by
+  `python -m weave rag-secret`), Vault later. Nothing hard-coded.
+- The DB listens on localhost only in the default `docker-compose.yml`.
 
 ---
 
-## Appendix C. Laptop demo of the Knowledge API (design for phase 4D, not built)
+## 9. What can fail, and what happens
 
+| If this fails | What breaks | What we do |
+|---|---|---|
+| Postgres is down | Semantic search | Tools return "knowledge service unavailable"; agents fall back to `search_code` (git grep) and `find_symbol`. Ingest retries on the next poll. |
+| Model files missing | Indexing and search | Fail at startup with a clear "run `python -m weave fetch-models`" message. |
+| Ingest crashes mid-file | Nothing visible | Each file is one transaction; `indexed_sha` only moves when the whole diff is done, so the next run redoes it. |
+| Index is behind `main` | Slightly stale answers | Every hit carries its `commit_sha`; the packer warns when it differs from the agent's base SHA. |
+| Re-ranker is slow on CPU | Query latency | Lower the candidate count (40 → 20) or run the service on a GPU box. |
+
+---
+
+## 10. Phases
+
+| Phase | Deliverable | Done when |
+|---|---|---|
+| 0 | `docker-compose.yml` + Postgres image (pgvector), schema migrations, `WEAVE_PG_*` settings | **Done 2026-12-02**: `migrate()` runs clean on an empty DB and twice in a row; 215 tests in `tests/rag/` |
+| 1 | `CodeChunker`, `DocChunker`, `Embedder`, `PgStore`, full `Ingestor` run | Demo repo `k8s-restore` fully indexed; tests for chunk boundaries per language |
+| 2 | `Reranker`, `Retriever`, `ContextPacker`, `eval.py` + golden set (≥ 50 questions per repo) | Recall@10 and MRR reported; beats today's design-doc search on its own questions; latency measured |
+| 3 | Incremental ingest by SHA diff, `kg.node.changed`, poll + post-merge trigger | Changing one function re-embeds only that function's chunk(s) |
+| 4 | Wire into `mcp_server.py` (`search_designs`, new `search_code_semantic`), agent tool + `policy.toml` entry (L0), move design docs into `PGVectorStore`, remove the JSON-file index, fastembed and BM25 packages | Existing tests pass; old `vectors/` folder no longer used |
+| 4D | Demo sharing (section 13): MCP over streamable HTTP, per-colleague bearer tokens, TLS, firewall rule, `serve --demo` command | A colleague's Claude Code on another machine gets cited search results; a request without a valid token is refused and audited |
+| 5 | Code graph from SQLite into the same Postgres | `find_symbol` / `callers_of` / `impact` answer from Postgres |
+
+**Phase 5 choice (recommendation):** start with plain `nodes`/`edges` tables and recursive SQL, because every graph
+question we ask today is 1–2 hops (callers, tests, impact). Add Apache AGE (Cypher queries, as in the diagram) only
+when we need deeper graph queries. Simpler to run, and AGE can be added later without changing the tables' meaning.
+
+---
+
+## 11. Testing
+
+- Unit tests for chunk boundaries per language (a function is one chunk, a 2,000-line function is split with
+  overlap, broken syntax still chunks).
+- Store and retriever tests run against a real Postgres in a container (same image as production), not a mock.
+- Ingest tests on a small git repo: commit, change one function, check that exactly one chunk is re-embedded.
+- Security tests: a deny-listed file never appears in `chunks`; a restricted chunk never comes back without
+  `allow_restricted`.
+- Eval runs in CI on the golden set; a drop in Recall@10 fails the build.
+
+---
+
+## 12. Open questions (decide before phase 1)
+
+1. Which repos and languages go first? (Sets which tree-sitter grammars we test properly. For the demo they must
+   contain no security-restricted code; see section 13.)
+2. ~~Is there a GPU box for the first full index?~~ Answered: the developer laptop has an NVIDIA RTX 1000 Ada
+   (6 GB VRAM), enough for the 0.6B embedder and the re-ranker together.
+3. ~~Where does Postgres run?~~ Answered for the demo: Docker on the developer laptop (section 13).
+4. Who writes the golden question set? It needs people who know the product code.
+5. Does the security team need to approve a laptop serving code search on the corporate network, even for a demo?
+
+---
+
+## 13. Demo setup: the laptop serves the Knowledge API (chosen, D8)
 
 A temporary setup so 2–3 colleagues can try the RAG search from their own machines. Not the long-term home.
 
-#### Hardware (measured 2026-12-02)
+### Hardware (measured 2026-12-02)
 
 | Part | Value | Consequence |
 |---|---|---|
@@ -790,7 +418,7 @@ A temporary setup so 2–3 colleagues can try the RAG search from their own mach
 | RAM / disk | 64 GB / ~1.4 TB free | No limits for the demo. |
 | Docker | Docker Desktop installed (WSL2) | Start it before running Postgres. |
 
-#### Shape
+### Shape
 
 ```
 Colleague's machine (Claude Code / IDE)
@@ -804,7 +432,7 @@ Laptop  :8443  Knowledge API (MCP over streamable HTTP), runs natively on Window
 Laptop  127.0.0.1:5432  PostgreSQL + pgvector in Docker (bound to localhost: never reachable from other machines)
 ```
 
-#### Rules for the demo
+### Rules for the demo
 
 - **Only non-restricted repos are indexed.** Restricted paths are not stored at all on the laptop (stricter than the
   normal "store but filter" rule), and deny-listed paths are never stored anyway.
@@ -818,7 +446,7 @@ Laptop  127.0.0.1:5432  PostgreSQL + pgvector in Docker (bound to localhost: nev
   to the colleagues' subnet.
 - **Use the laptop's DNS name, not its IP**, because the IP changes between office, Wi-Fi and VPN.
 
-#### What a colleague does
+### What a colleague does
 
 ```
 claude mcp add --transport http weave-knowledge https://<laptop-hostname>:8443/mcp \
@@ -827,65 +455,21 @@ claude mcp add --transport http weave-knowledge https://<laptop-hostname>:8443/m
 
 They need no Postgres, Python, models or GPU.
 
-#### Known limits
+### Known limits
 
 - Works only while the laptop is on, awake and on the corporate network. Disable sleep during demo sessions.
 - Corporate VPNs often block laptop-to-laptop traffic. **Test reachability first** from one colleague's machine
   (`Test-NetConnection <laptop-hostname> -Port 8443`) before building the rest of the demo plumbing.
 - One GPU, one process: fine for a few people, not for a team.
 
-#### Code changes needed (phase 4D)
+### Code changes needed (phase 4D)
 
 1. `mcp_server.py`: add the streamable HTTP transport next to stdio, with a token check on every request.
 2. A small token store (create / list / revoke) and `rag.search` audit events carrying the token name.
 3. A `python -m weave serve --demo --port 8443 --cert ... --key ...` command that refuses to start if Postgres is not
    bound to localhost or if any indexed chunk is restricted.
 
-#### Ending the demo
+### Ending the demo
 
 Delete the firewall rule and revoke all tokens. Moving to a shared server later reuses the same API and database
 schema: only the host changes (option 2 in the sharing discussion: the laptop indexes on its GPU, the server serves).
-
----
-
-## Appendix D. Build log: integration into WEAVE (2026-12-10)
-
-
-The knowledge service now feeds the orchestration cell where the architecture diagram puts it. One module,
-`weave/rag/integration.py` (`WeaveKnowledge`, one per process), is the only way WEAVE code reaches it.
-
-| Diagram box | What happens now | Code |
-|---|---|---|
-| Every agent step → Context (RAG via MCP) | Before its first model call, each agent gets up to ~1500 tokens of cited passages retrieved for its own task: Planner/Validator by the CIS requirements, Development by its task title, requirements and files, Test by the acceptance criteria, Review by the changed files. Wrapped as untrusted data. | `agents.run_agent(context_query=...)`, `orchestrator._query` |
-| Tools via MCP | New tool `search_knowledge(query, repo="", branch="")` for Planner, Development, Test, Review and Validator (L0, read-only; the Spec Analyst stays tool-less). Own repo on its base branch by default; any other indexed repo on its `main` or a named branch. Policy-checked and audited like every tool. | `agents._execute`, `policy.toml` |
-| Intake → Grounding | Related code and docs are attached to the CIS (`knowledge`) and shown at G1 next to the graph impact set. | `intake._knowledge`, `console._cis_html` |
-| Merge webhook → re-index changed files | After a G3 merge (background thread) and in the main-branch watcher, the cell's base branch is re-indexed incrementally from the **cell's own clone**, so the vector index and the code graph describe the same commit. `rag-ingest` leaves that branch to the clone and indexes the rest from GitHub. | `orchestrator.approve_g3`, `watch_knowledge`, `cli.ingest` |
-| Knowledge MCP server (access filter, citations) | Unchanged for external clients (`search_knowledge` MCP tool, with re-ranking). Agents use the same service in-process. | `mcp_server.py` |
-
-Rules:
-- **Audit:** every agent search is audited as `rag.search` with the change id and `agent:run`.
-- **Path policy:** hits go through WEAVE's path policy again (`policy.hidden`), even though restricted files are never indexed.
-- **No re-ranking for agents:** fusion only, about 1.5 s per query (re-ranking is about 23 s on CPU).
-- **Fails soft:** with no Postgres or no models, agents get no context block and the tool answers "unavailable". WEAVE retries after `RAG_RETRY_S` (60 s) and records `rag.unavailable`. `WEAVE_RAG=0` turns it off, and the WEAVE test suite runs that way.
-
-Robustness fix found while integrating:
-- If the previously indexed commit no longer exists (force-push upstream, or a re-cloned cell repo), `git diff` used to fail and the branch could not be ingested.
-- The ingestor now does a full re-index of that branch instead (`GitRepo.has_commit`).
-
-Verified (tests/rag/test_integration.py, real Postgres and git, fake embedder):
-- Context is scoped, cited and wrapped.
-- Policy-hidden paths are filtered out.
-- The tool is allowed for the five working agents and denied to the Spec Analyst, and is audited with the change id.
-- Bad filters are rejected, and an unavailable service is retried only after the wait.
-- `run_agent` puts the context in front of the task.
-- Local merges are re-indexed incrementally.
-
-Live check on the real index:
-- The planner query for `oidc-discovery-endpoints.md` returns `auth-service@main app/oidc.py (discovery_document)` first, in 1.6 s.
-- A Development cross-repo search finds `payments-api` `Charge.Valid`.
-
-Open points:
-- **Boilerplate in the context.** `LICENSE` and README filler fill the rest of the context block. Options: drop `LICENSE`-type files at ingest, or retrieve fewer passages (lower k) when the scores fall off.
-- **Not built:**
-  - the gateway's semantic cache (so there is nothing for `kg.node.changed` to evict yet);
-  - the Knowledge Curator / learning loop (`rag-eval` on the golden set is the eval gate to build on).

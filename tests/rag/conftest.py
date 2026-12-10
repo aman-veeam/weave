@@ -15,14 +15,6 @@ from weave.rag.migrations import Migrator
 from weave.rag.settings import PostgresSettings
 
 
-def real_data_dir() -> Path:
-    return Path(r"C:\weave-data") if os.name == "nt" else Path.home() / ".weave"
-
-
-# Models are 2.4 GB: tests use the real downloaded copies, not the temp WEAVE_HOME.
-os.environ.setdefault("WEAVE_MODELS", str(real_data_dir() / "models"))
-
-
 def real_password_file() -> Path:
     # The root conftest points WEAVE_HOME at a temp folder, so compute the real default the same way config.py does.
     env = os.environ.get("WEAVE_PG_PASSWORD_FILE")
