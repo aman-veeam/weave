@@ -255,3 +255,15 @@ def cell_repo_head(cell, branch):
 def git_for(cell):
     from weave.rag.gitsource import GitRepo
     return GitRepo(cell["id"], cell["repo"])
+
+
+# ---- change events ------------------------------------------------------------------------------------------------
+
+def test_index_changes_have_their_own_topic_not_the_code_graph_one():
+    from weave.control import bus
+    from weave.rag.cli import _publish_change
+    _publish_change("auth-service", "main", "a" * 40, ["app/oidc.py"])
+    ev = bus.read(0, topic_prefix="rag.index.changed", limit=1000)[-1]
+    assert ev["payload"] == {"source": "rag", "repo": "auth-service", "branch": "main", "sha": "a" * 40,
+                             "files": ["app/oidc.py"]}
+    assert not any(e["payload"].get("source") == "rag" for e in bus.read(0, topic_prefix="kg.node.changed", limit=1000))

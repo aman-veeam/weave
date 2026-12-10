@@ -29,7 +29,7 @@ repo, branch, file, lines and commit. No code or question leaves our network: th
         ▼                                            ▼
    Ingestor ── changed files only ── chunk (tree-sitter) ── embed (Qwen3-Embedding-0.6B, local)
         │                                                        │
-        │ emits kg.node.changed (WEAVE bus)                      ▼
+        │ emits rag.index.changed (WEAVE bus)                      ▼
         │                                  PostgreSQL 16 + pgvector (vectors + full-text + metadata)
         ▼                                                        │
    Gateway cache eviction (planned)                             ▼
@@ -51,7 +51,7 @@ repo, branch, file, lines and commit. No code or question leaves our network: th
 |---|---|
 | a question, optionally limited to repos, branches and code or docs | up to `k` passages, each with a **citation** `repo@branch path:start-end @ commit10 (symbol)` |
 | "context for a model" | the passages merged where they touch, cut to a token budget, wrapped in an `<untrusted_data>` envelope |
-| "tell me when knowledge changes" | a `kg.node.changed` event per re-indexed branch (section 5.3) |
+| "tell me when knowledge changes" | a `rag.index.changed` event per re-indexed branch (section 5.3) |
 
 **Quality** (24 test questions with known answers, `tests/rag/golden_rw.toml`):
 
@@ -333,17 +333,18 @@ Errors:
   headed by its citation, and the whole thing is wrapped as `<untrusted_data source="the WEAVE knowledge service
   (repository content)">`. A passage that doesn't fit the budget is dropped, never cut in half.
 
-### 5.3 kg.node.changed (from the knowledge service)
+### 5.3 rag.index.changed (from the knowledge service)
 
 Published on the WEAVE event bus (an SQLite events table today; NATS JetStream in the target) after each branch
 is re-indexed:
 ```json
-{"topic": "kg.node.changed", "actor": "knowledge_ingestor",
+{"topic": "rag.index.changed", "actor": "knowledge_ingestor",
  "payload": {"source": "rag", "repo": "auth-service", "branch": "main", "sha": "<40 hex>", "files": ["app/oidc.py"]}}
 ```
 
-- Events with `source: "rag"` and no `cell` come from the vector index.
-- Code-graph events carry `cell`. The Broadcast agent routes only those.
+- Its own topic: the code graph publishes `kg.node.changed` (with `cell`, added/modified/removed nodes) and the
+  Broadcast agent routes only that one. Until 2026-12-10 the vector index reused `kg.node.changed` with a
+  different payload, which Broadcast silently dropped and the live narration mislabelled.
 
 ### 5.4 Data model (read-only for everyone else)
 
@@ -365,7 +366,7 @@ is re-indexed:
 | Tools via MCP | `search_knowledge` for the Planner, Development, Review and Validator (not Test) | keep the tool read-only and on the allow-list | **Built** |
 | Intake: Grounding | related code and docs attached to the CIS, shown at G1 | — | **Built** |
 | Merge webhook → re-index | re-index after a G3 merge and when main moves | GitHub webhook → `rag-ingest --repo X` (replaces polling) | merge path **Built**, webhook **Planned** |
-| AI gateway: semantic cache | `kg.node.changed` with repo, branch and files | evict cache entries whose sources include those files | **Planned** (no semantic cache yet) |
+| AI gateway: semantic cache | `rag.index.changed` with repo, branch and files | evict cache entries whose sources include those files | **Planned** (no semantic cache yet) |
 | AI gateway: output guards (grounding) | citations to check model claims against | verify cited `path:lines@sha` exist via `search_knowledge` | **Planned** |
 | Control plane: policy engine | the decision contract in 4.3 | own the Rego rules and the bundle | **Planned** |
 | Control plane: identity + secrets | the token rules in 4.2, the secrets in 4.4 | issuer, audience, service accounts, Vault roles | **Planned** |
@@ -407,7 +408,7 @@ real models, and `-m "not models"` skips them.
 3. **Identity:** OIDC token verification and agent tokens that carry `cell` and `change_id` (4.2).
 4. **Vault:** split reader and writer roles, rotating credentials with reconnect on auth failure, and a GitHub App
    token for private repos (4.4).
-5. **GitHub webhook:** re-index on push instead of polling. Gateway: cache eviction on `kg.node.changed`.
+5. **GitHub webhook:** re-index on push instead of polling. Gateway: cache eviction on `rag.index.changed`.
 6. **Quality:** ~~drop boilerplate (`LICENSE`) from agent context~~ (done); grow the golden set beyond 24 questions; decide
    on GPU re-ranking.
 
@@ -675,7 +676,7 @@ document answer the query? yes/no", and the relevance is the probability of "yes
 6. `docstore_strategy=UPSERTS`: a file whose hash is unchanged is skipped; a changed file's old chunks are deleted
    and replaced. The ingestion cache skips re-embedding chunks whose text did not change.
 7. Deleted files: `vector_store.delete(ref_doc_id)` and docstore delete.
-8. Update `index_state.indexed_sha`, then publish `kg.node.changed` on the WEAVE bus with the changed files.
+8. Update `index_state.indexed_sha`, then publish `rag.index.changed` on the WEAVE bus with the changed files.
 
 **Model change:** index into a new table (for example `data_code_chunks_v2`) with the new model, run the eval, then
 switch `settings.py`. Nothing goes down during the switch.
@@ -901,5 +902,5 @@ Open points:
   `LICENSE`/`LICENCE`/`COPYING`/`NOTICE` files (reason "license boilerplate"). An existing index keeps its old
   licence chunks until that branch is fully re-indexed. Still open: retrieve fewer passages when the scores fall off.
 - **Not built:**
-  - the gateway's semantic cache (so there is nothing for `kg.node.changed` to evict yet);
+  - the gateway's semantic cache (so there is nothing for `rag.index.changed` to evict yet);
   - the Knowledge Curator / learning loop (`rag-eval` on the golden set is the eval gate to build on).

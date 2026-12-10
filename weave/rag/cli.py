@@ -48,7 +48,7 @@ def fetch_models() -> str:
 
 def _publish_change(repo: str, branch: str, commit: str, files: list[str]):
     from ..control import bus
-    bus.publish("kg.node.changed", "", "knowledge_ingestor", source="rag", repo=repo, branch=branch, sha=commit,
+    bus.publish("rag.index.changed", "", "knowledge_ingestor", source="rag", repo=repo, branch=branch, sha=commit,
                 files=files[:500])
 
 

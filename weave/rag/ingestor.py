@@ -5,7 +5,7 @@ Per (repo, branch):
   2. first run or model change -> every file; otherwise -> only files git says changed since the indexed commit;
   3. filter files (policy, binary, size, UTF-8), chunk them, embed only chunk texts not already in the cache;
   4. per file: delete its old chunks, insert the new ones; deleted files lose their chunks;
-  5. record the new commit in index_state, then report the change (kg.node.changed) through on_change.
+  5. record the new commit in index_state, then report the change (rag.index.changed on the WEAVE bus) through on_change.
 A crash before step 5 is safe: the next run diffs from the same old commit and redoes the same files.
 Branches that disappear from the remote (or stop matching the patterns) lose their chunks and state.
 """
