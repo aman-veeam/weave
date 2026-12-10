@@ -43,6 +43,8 @@ MODEL_TIERS = {"small": "claude-haiku-5-5", "default": "claude-sonnet-5-5", "hig
 PRICES = {  # USD per million tokens (input, output), list price Oct 2026
     "claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0)}
 MODEL_TIMEOUT_S = 600
+# Agent loop: "classic" (JSON actions, any backend) or "deep" (Deep Agents, native tool calls, anthropic backend only).
+AGENT_RUNTIME = os.environ.get("WEAVE_AGENT_RUNTIME", "classic")
 MAX_REVIEW_ROUNDS = 3       # review loop: after this many rounds the change escalates to a human
 AGENT_MAX_STEPS = 30        # model turns per agent task
 CHECK_TIMEOUT_S = 300

@@ -17,6 +17,10 @@ dependencies = [
     "anthropic>=1",
     "pytest>=9.2.0",
     "llama-index-vector-stores-postgres>=0.10.0",
+    "langgraph>=1",
+    "langgraph-checkpoint-sqlite>=2",
+    "deepagents>=0.7.48",
+    "pydantic>=2",
 ]
 
 [tool.uv]
