@@ -82,7 +82,7 @@ def search(settings: PostgresSettings, query: str, repos=None, branches=None, so
     from .service import KnowledgeService
     svc = KnowledgeService(settings, use_reranker=rerank, audit=audit.record)
     try:
-        hits = svc.search(query, AccessContext(caller="cli"), repos=repos, branches=branches, source=source, k=k)
+        hits = svc.search(query, AccessContext(caller="cli", purpose="cli"), repos=repos, branches=branches, source=source, k=k)
         if not hits:
             return "No matching passages."
         if show_context:

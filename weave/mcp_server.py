@@ -92,7 +92,7 @@ def search_knowledge(query: str, repo: str | None = None, branch: str | None = N
     from .rag.retriever import AccessContext
     svc = _knowledge_service()
     try:
-        hits = svc.search(query, AccessContext(caller="mcp"), repos=[repo] if repo else None,
+        hits = svc.search(query, AccessContext(caller="mcp", purpose="mcp"), repos=[repo] if repo else None,
                           branches=[branch] if branch else None, source=source, k=max(1, min(k, 10)))
     except ValueError as e:
         return f"Invalid search: {e}"

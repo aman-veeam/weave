@@ -1,4 +1,6 @@
 """KnowledgeRetriever on real Postgres with the fake embedder and a word-overlap reranker; ContextPacker."""
+import hashlib
+
 import pytest
 from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
 
@@ -122,6 +124,9 @@ def test_every_search_is_audited(table):
     assert args == ("test-agent", "rag.search", "")
     assert kw["query_chars"] == len("charge amount") and kw["repos"] == ["payments"] and kw["reranked"] is False
     assert kw["hits"] == [h.citation for h in hits]
+    assert kw["query_sha256"] == hashlib.sha256(b"charge amount").hexdigest() and "charge amount" not in str(kw)
+    assert kw["scores"] == [round(h.score, 4) for h in hits] and kw["fused_ranks"] == [h.fused_rank for h in hits]
+    assert kw["purpose"] == ""
 
 
 def test_hit_fields_and_citation(table):

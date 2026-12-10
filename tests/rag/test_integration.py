@@ -1,11 +1,13 @@
 """The knowledge service inside WEAVE: agent Context step, search_knowledge tool, intake grounding, merge re-index.
 Real Postgres, a real git repo as the cell, the fake embedder, and WEAVE's real policy engine and audit log."""
+import hashlib
 import json
 import uuid
 
 import pytest
 from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
 
+from weave import db
 from weave.cell import agents
 from weave.control import audit, gateway
 from weave.rag.integration import NO_MATCH, UNAVAILABLE, WeaveKnowledge, set_knowledge
@@ -99,9 +101,40 @@ def test_tool_is_denied_to_the_quarantined_spec_analyst(kn, cell):
     assert out.startswith("DENIED by policy rule tool.allowlist")
 
 
-@pytest.mark.parametrize("agent", ["planner", "development", "test", "review", "validator"])
-def test_every_working_agent_is_offered_the_tool(agent):
+@pytest.mark.parametrize("agent", ["planner", "development", "review", "validator"])
+def test_knowledge_agents_are_offered_the_tool(agent):
     assert "search_knowledge(query" in agents._system("role", agent, "{}", 1)
+
+
+@pytest.mark.parametrize("agent", ["test", "spec_analyst", "broadcast"])
+def test_test_and_tool_less_agents_are_not_offered_the_tool(agent):
+    assert "search_knowledge" not in agents._system("role", agent, "{}", 1)
+
+
+def test_tool_is_denied_to_the_test_agent(kn, cell):
+    cid = change_id()
+    out = agents.dispatch(run_for(cell, "test", cid), "search_knowledge", {"query": "issuer"})
+    assert out.startswith("DENIED by policy rule tool.allowlist")
+    assert [e["kind"] for e in audit.events(cid)] == ["policy.deny"]  # denied before any search ran
+
+
+def events_by_kind(cid):
+    return {e["kind"]: e for e in audit.events(cid)}
+
+
+def test_tool_audit_links_query_hash_found_hits_and_given_passages(kn, cell):
+    cid, query = change_id(), "discovery document issuer"
+    agents.dispatch(run_for(cell, "planner", cid), "search_knowledge", {"query": query})
+    ev = events_by_kind(cid)
+    sha = hashlib.sha256(query.encode()).hexdigest()
+    call, search, packed = ev["tool.call"]["data"], ev["rag.search"]["data"], ev["rag.packed"]["data"]
+    assert call["args"] == {"query_chars": len(query), "query_sha256": sha}  # text stays out of the permanent log
+    assert query not in json.dumps([call, search, packed])
+    assert search["query_sha256"] == sha and search["purpose"] == "tool" and search["repos"] == ["auth-service"]
+    assert len(search["hits"]) == len(search["scores"]) == len(search["fused_ranks"]) >= 1
+    assert search["fused_ranks"] == sorted(search["fused_ranks"])  # no re-ranker for agents: fusion order
+    assert packed["purpose"] == "tool" and packed["given"][0].startswith("auth-service@main app/oidc.py")
+    assert set(packed["given"]) <= set(search["hits"]) and packed["tokens"] <= packed["budget"]
 
 
 def test_tool_can_search_another_branch_and_rejects_bad_filters(kn, cell):
@@ -148,6 +181,40 @@ def test_run_agent_puts_retrieved_context_in_front_of_the_task(kn, cell, monkeyp
     agents.run_agent(agents.Run({"id": cid, "ceiling": 3}, cell, "development", "T2", cell["repo"]), "role",
                      "no retrieval", "{}")
     assert seen[1] == "no retrieval"
+    ctx = [e["data"] for e in audit.events(cid) if e["kind"] in ("rag.search", "rag.packed")]
+    assert {d["purpose"] for d in ctx} == {"context"}
+
+
+def first_prompt(monkeypatch, cell, agent, cid):
+    seen = []
+
+    def model(change_id, agent, system, messages, tier="default", required=(), run_id=""):
+        seen.append(messages[0]["content"])
+        return {"thought": "done", "actions": [{"tool": "finish", "args": {"summary": "ok"}}]}
+    monkeypatch.setattr(gateway, "call_json", model)
+    agents.run_agent(agents.Run({"id": cid, "ceiling": 3}, cell, agent, "T1", cell["repo"]), "role", "TASK", "{}",
+                     context_query="discovery document jwks issuer")
+    return seen[0]
+
+
+def test_context_step_obeys_policy_the_test_agent_gets_none(kn, cell, monkeypatch):
+    cid = change_id()
+    assert first_prompt(monkeypatch, cell, "test", cid) == "TASK"
+    kinds = [e["kind"] for e in audit.events(cid)]
+    assert "rag.search" not in kinds and "rag.packed" not in kinds
+    deny = next(e for e in audit.events(cid) if e["kind"] == "policy.deny")
+    assert deny["data"]["step"] == "context" and deny["data"]["rule"] == "tool.allowlist"
+
+
+def test_context_step_obeys_the_kill_switch(kn, cell, monkeypatch):
+    cid = change_id()
+    db.set_setting("kill_all", "1")
+    try:
+        assert first_prompt(monkeypatch, cell, "development", cid) == "TASK"
+    finally:
+        db.set_setting("kill_all", "0")
+    assert any(e["kind"] == "policy.deny" and e["data"]["rule"] == "kill.switch" for e in audit.events(cid))
+    assert not any(e["kind"] == "rag.search" for e in audit.events(cid))
 
 
 # ---- intake grounding ----------------------------------------------------------------------------------------------

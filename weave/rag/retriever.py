@@ -5,6 +5,7 @@ LlamaIndex pieces and the settings they need (verified in their source):
 - QueryFusionRetriever: num_queries=1 (no LLM-generated extra queries), use_async=False, and an explicit MockLLM,
   because otherwise it reads Settings.llm, which defaults to OpenAI. Fusion is rank-based (1 / (rank + 60)).
 """
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -27,6 +28,7 @@ class AccessContext:
     caller: str                     # agent name or demo-token name, for the audit log
     allow_restricted: bool = False  # restricted chunks never go to an external model
     change_id: str = ""            # WEAVE change the search was made for (audit only)
+    purpose: str = ""              # context | tool | grounding | mcp | cli (audit only)
 
 
 @dataclass(frozen=True)
@@ -115,8 +117,12 @@ class KnowledgeRetriever:
         fused = self._fuse(query, filters)
         hits = self._rerank(query, fused)[:k]
         if self._audit:
-            self._audit(ctx.caller, "rag.search", ctx.change_id, query_chars=len(query), repos=repos or [], branches=branches or [],
-                        source=source or "", reranked=self.reranks, hits=[h.citation for h in hits])
+            # The query text stays out of the permanent log; its sha256 links this event to the agent's transcript.
+            self._audit(ctx.caller, "rag.search", ctx.change_id, purpose=ctx.purpose, query_chars=len(query),
+                        query_sha256=hashlib.sha256(query.encode("utf-8")).hexdigest(), repos=repos or [],
+                        branches=branches or [], source=source or "", reranked=self.reranks,
+                        hits=[h.citation for h in hits], scores=[round(h.score, 4) for h in hits],
+                        fused_ranks=[h.fused_rank for h in hits])
         return hits
 
     def _fuse(self, query: str, filters) -> list[NodeWithScore]:

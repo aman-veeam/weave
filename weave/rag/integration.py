@@ -77,45 +77,53 @@ class WeaveKnowledge:
         return [repo], [branch or (cell.get("base_branch", "main") if own else "main")]
 
     def search(self, cell: dict, query: str, caller: str, change_id: str = "", repo: str = "", branch: str = "",
-               k: int = 5) -> list[Hit] | None:
+               k: int = 5, purpose: str = "") -> list[Hit] | None:
         """None when the service is unavailable. Raises ValueError for a bad query or filter."""
         svc = self.service
         if svc is None:
             return None
         repos, branches = self.scope(cell, repo, branch)
-        hits = svc.search(query, AccessContext(caller, change_id=change_id), repos=repos, branches=branches, k=k)
+        hits = svc.search(query, AccessContext(caller, change_id=change_id, purpose=purpose), repos=repos,
+                          branches=branches, k=k)
         return [h for h in hits if not policy.hidden(h.path)]  # the index skips these already; never trust one layer
 
     def context(self, cell: dict, query: str, caller: str, change_id: str = "",
                 budget_tokens: int = config.RAG_CONTEXT_TOKENS, k: int = 5) -> str:
         """The Context step: a cited, untrusted-data block for the agent's first prompt, or '' if nothing helps."""
         try:
-            hits = self.search(cell, query.strip()[:2000], caller, change_id, k=k)
+            hits = self.search(cell, query.strip()[:2000], caller, change_id, k=k, purpose="context")
         except Exception as e:  # noqa: BLE001 - retrieval must never stop an agent
             audit.record("knowledge_service", "rag.context_failed", change_id, caller=caller, error=str(e)[:300])
             return ""
         if not hits:
             return ""
-        return self._svc.context(hits, budget_tokens).text
+        return self._pack(hits, budget_tokens, caller, change_id, "context")
 
     def tool(self, cell: dict, args: dict, caller: str, change_id: str = "") -> str:
         """search_knowledge(query, repo="", branch="") for agents."""
         try:
             hits = self.search(cell, str(args.get("query", "")), caller, change_id,
-                               str(args.get("repo") or ""), str(args.get("branch") or ""))
+                               str(args.get("repo") or ""), str(args.get("branch") or ""), purpose="tool")
         except ValueError as e:
             return f"(invalid search: {e})"
         if hits is None:
             return UNAVAILABLE
         if not hits:
             return NO_MATCH
-        return self._svc.context(hits, 2 * config.RAG_CONTEXT_TOKENS).text
+        return self._pack(hits, 2 * config.RAG_CONTEXT_TOKENS, caller, change_id, "tool")
+
+    def _pack(self, hits: list[Hit], budget_tokens: int, caller: str, change_id: str, purpose: str) -> str:
+        """Pack hits for a model and record exactly which passages it was given (rag.search lists what was found)."""
+        packed = self._svc.context(hits, budget_tokens)
+        audit.record(caller, "rag.packed", change_id, purpose=purpose, given=[h.citation for h in packed.used],
+                     dropped=packed.dropped, tokens=packed.tokens, budget=budget_tokens)
+        return packed.text
 
     def grounding(self, cell: dict, cis: dict, change_id: str = "", k: int = 3) -> list[dict]:
         """Related code/doc passages for the CIS (intake Grounding). Empty if nothing or unavailable."""
         query = f"{cis.get('feature', '')} " + " ".join(str(r.get("text", "")) for r in cis.get("requirements", [])[:3])
         try:
-            hits = self.search(cell, query.strip()[:2000], "spec_analyst", change_id, k=k) or []
+            hits = self.search(cell, query.strip()[:2000], "spec_analyst", change_id, k=k, purpose="grounding") or []
         except Exception as e:  # noqa: BLE001 - grounding is optional
             audit.record("knowledge_service", "rag.context_failed", change_id, caller="spec_analyst", error=str(e)[:300])
             return []

@@ -176,9 +176,14 @@ Rules for every identity provider we plug in:
 ### 4.3 Policy engine (control plane: "Policy engine · OPA · every call")
 
 **Today:**
-- **Tool allow-list:** WEAVE's own engine (`weave/control/policy.py` + `policy.toml`) checks every agent tool call.
-  `search_knowledge` is an L0 (read-only) tool for the Planner, Development, Test, Review and Validator. The Spec
-  Analyst is quarantined and gets no tools. The kill switch also blocks it.
+- **One decision for both ways an agent gets knowledge:** WEAVE's own engine (`weave/control/policy.py` +
+  `policy.toml`) checks every `search_knowledge` tool call **and** the automatic Context step before an agent's
+  first model call (`agents._knowledge_context` calls `policy.check(agent, "search_knowledge", ...)`). Removing the
+  tool from an agent in `policy.toml` therefore removes its retrieved context too, and the kill switch stops both.
+- **Who may use it:** `search_knowledge` is an L0 (read-only) tool for the Planner, Development, Review and
+  Validator. **The Test agent does not get it:** tests are written from the acceptance criteria, and its context
+  query is denied and audited as `policy.deny` (`step: "context"`). The Spec Analyst and Broadcast hold no tools.
+  The deterministic checks (`step_checking`) run the cell's commands only and never touch the knowledge service.
 - **Restricted chunks:** every WEAVE search runs with `allow_restricted=False`.
 - **Path policy:** every hit passes `policy.hidden()` (`paths.deny` + `paths.restricted`).
 
@@ -258,7 +263,8 @@ API builds the `AccessContext`. Nothing below it changes.
 
 Rules:
 - **Where secrets live:** files or Vault only. Never in code, git, env values, logs, audit data or prompts.
-- **Audit rows hold no query text:** they record the query length, filters and citations only.
+- **Audit rows hold no query text:** they record the query length and sha256, filters and citations only. This
+  includes the `tool.call` event for `search_knowledge`, whose args are logged as `query_chars` + `query_sha256`.
 - **Secrets are never indexed:** `.env`, key and certificate files are on the deny list.
 - **Defence in depth:** the gateway's secret scrubber still runs on every model call.
 - **Password rotation needs a code change (open item, planned):** today the password file is read when the
@@ -266,19 +272,23 @@ Rules:
 
 ### 4.5 Audit
 
-Every search writes a `rag.search` event to WEAVE's hash-chained audit log:
+One agent search leaves this trail in WEAVE's hash-chained audit log, all under the same `change_id`:
 
-| Field | Value |
-|---|---|
-| `actor` | caller today (`development:<run>`, `mcp`), verified `sub` in the target |
-| `change_id` | the WEAVE change the search was made for (empty outside a change) |
-| `query_chars`, `repos`, `branches`, `source`, `reranked` | what was asked (not the query text) |
-| `hits` | the citations returned |
+| Event | Written by | Fields |
+|---|---|---|
+| `tool.call` / `policy.deny` | policy engine, per tool call (deny also for the Context step, with `step: "context"`) | agent, run, task, rule, reason, args with `query_chars` + `query_sha256` |
+| `rag.search` | retriever, per search | `actor` (`development:<run>`, `mcp`, `cli`), `purpose` (`context`, `tool`, `grounding`, `mcp`, `cli`), `query_chars`, `query_sha256`, `repos`, `branches`, `source`, `reranked`, and per hit, in order: `hits` (citations), `scores`, `fused_ranks` |
+| `rag.packed` | integration, when hits go to a model | `purpose`, `given` (citations the model actually received), `dropped`, `tokens`, `budget` |
+
+- **What was asked:** the query text is never stored. Its sha256 links `tool.call` and `rag.search` together and to
+  the agent's transcript. Context-step queries are built from the CIS, so they can be rebuilt and re-hashed.
+- **What came back:** citations carry the commit SHA, so the exact text can be re-read from git. `rag.search`
+  lists what was found; `rag.packed` lists what the model was given after the token budget.
+- **Target:** the verified OIDC `sub` replaces the caller string in `actor`.
 
 Other events:
 - `rag.unavailable`, `rag.context_failed`: the service could not answer and the agent ran without it.
 - `rag.reindexed`, `rag.reindex_failed`: a cell's base branch was re-indexed after a merge.
-- `policy.deny` with rule `tool.allowlist`: an agent tried the tool without permission.
 
 ### 4.6 Data-handling rules (non-negotiable)
 
@@ -352,7 +362,7 @@ is re-indexed:
 | Box | What it gets from the knowledge service | What that team does | Status |
 |---|---|---|---|
 | Orchestration cell: agent step "Context" | cited passages for each agent's task before its first model call | — | **Built** (`agents.run_agent(context_query=…)`) |
-| Tools via MCP | `search_knowledge` for the Planner, Development, Test, Review and Validator | keep the tool read-only and on the allow-list | **Built** |
+| Tools via MCP | `search_knowledge` for the Planner, Development, Review and Validator (not Test) | keep the tool read-only and on the allow-list | **Built** |
 | Intake: Grounding | related code and docs attached to the CIS, shown at G1 | — | **Built** |
 | Merge webhook → re-index | re-index after a G3 merge and when main moves | GitHub webhook → `rag-ingest --repo X` (replaces polling) | merge path **Built**, webhook **Planned** |
 | AI gateway: semantic cache | `kg.node.changed` with repo, branch and files | evict cache entries whose sources include those files | **Planned** (no semantic cache yet) |
@@ -857,14 +867,14 @@ The knowledge service now feeds the orchestration cell where the architecture di
 
 | Diagram box | What happens now | Code |
 |---|---|---|
-| Every agent step → Context (RAG via MCP) | Before its first model call, each agent gets up to ~1500 tokens of cited passages retrieved for its own task: Planner/Validator by the CIS requirements, Development by its task title, requirements and files, Test by the acceptance criteria, Review by the changed files. Wrapped as untrusted data. | `agents.run_agent(context_query=...)`, `orchestrator._query` |
-| Tools via MCP | New tool `search_knowledge(query, repo="", branch="")` for Planner, Development, Test, Review and Validator (L0, read-only; the Spec Analyst stays tool-less). Own repo on its base branch by default; any other indexed repo on its `main` or a named branch. Policy-checked and audited like every tool. | `agents._execute`, `policy.toml` |
+| Every agent step → Context (RAG via MCP) | Before its first model call, each agent gets up to ~1500 tokens of cited passages retrieved for its own task: Planner/Validator by the CIS requirements, Development by its task title, requirements and files, Review by the changed files. Gated by the same policy decision as the tool, so the Test agent (not allowed) gets none. Wrapped as untrusted data. | `agents.run_agent(context_query=...)`, `orchestrator._query` |
+| Tools via MCP | New tool `search_knowledge(query, repo="", branch="")` for Planner, Development, Review and Validator (L0, read-only; Test, Spec Analyst and Broadcast do not get it). Own repo on its base branch by default; any other indexed repo on its `main` or a named branch. Policy-checked and audited like every tool. | `agents._execute`, `policy.toml` |
 | Intake → Grounding | Related code and docs are attached to the CIS (`knowledge`) and shown at G1 next to the graph impact set. | `intake._knowledge`, `console._cis_html` |
 | Merge webhook → re-index changed files | After a G3 merge (background thread) and in the main-branch watcher, the cell's base branch is re-indexed incrementally from the **cell's own clone**, so the vector index and the code graph describe the same commit. `rag-ingest` leaves that branch to the clone and indexes the rest from GitHub. | `orchestrator.approve_g3`, `watch_knowledge`, `cli.ingest` |
 | Knowledge MCP server (access filter, citations) | Unchanged for external clients (`search_knowledge` MCP tool, with re-ranking). Agents use the same service in-process. | `mcp_server.py` |
 
 Rules:
-- **Audit:** every agent search is audited as `rag.search` with the change id and `agent:run`.
+- **Audit:** every agent search is audited as `rag.search` (query sha256, hits, scores, ranks) and `rag.packed` (what the model was given) with the change id and `agent:run`; see section 4.5.
 - **Path policy:** hits go through WEAVE's path policy again (`policy.hidden`), even though restricted files are never indexed.
 - **No re-ranking for agents:** fusion only, about 1.5 s per query (re-ranking is about 23 s on CPU).
 - **Fails soft:** with no Postgres or no models, agents get no context block and the tool answers "unavailable". WEAVE retries after `RAG_RETRY_S` (60 s) and records `rag.unavailable`. `WEAVE_RAG=0` turns it off, and the WEAVE test suite runs that way.
@@ -876,7 +886,7 @@ Robustness fix found while integrating:
 Verified (tests/rag/test_integration.py, real Postgres and git, fake embedder):
 - Context is scoped, cited and wrapped.
 - Policy-hidden paths are filtered out.
-- The tool is allowed for the five working agents and denied to the Spec Analyst, and is audited with the change id.
+- The tool and the Context step are allowed for Planner, Development, Review and Validator, denied to Test and the Spec Analyst, and stopped by the kill switch; each denial is audited.
 - Bad filters are rejected, and an unavailable service is retried only after the wait.
 - `run_agent` puts the context in front of the task.
 - Local merges are re-indexed incrementally.

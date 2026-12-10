@@ -68,6 +68,16 @@ def release_leases(change_id: str, task_id: str):
             del _leases[k]
 
 
+def _audit_args(tool: str, args: dict) -> dict:
+    """Knowledge queries can quote spec text, so the permanent audit log gets their length and sha256, not the text
+    (RAG-PLAN.md 4.5). The same hash is in the matching rag.search event."""
+    if tool == "search_knowledge" and isinstance(args.get("query"), str):
+        q = args["query"]
+        args = {**{k: v for k, v in args.items() if k != "query"}, "query_chars": len(q),
+                "query_sha256": hashlib.sha256(q.encode("utf-8")).hexdigest()}
+    return _summ(args)
+
+
 def _summ(args: dict) -> dict:
     out = {}
     for k, v in args.items():
@@ -100,7 +110,7 @@ def dispatch(run: Run, tool: str, args: dict) -> str:
                 dec = policy.Decision(False, "lease.conflict", f"{p} is leased by task {holder}")
             else:
                 _leases[(ch["id"], p)] = run.task_id
-    audit.record(run.agent, "tool.call" if dec.allowed else "policy.deny", ch["id"], tool=tool, args=_summ(args),
+    audit.record(run.agent, "tool.call" if dec.allowed else "policy.deny", ch["id"], tool=tool, args=_audit_args(tool, args),
                  rule=dec.rule, reason=dec.reason, task=run.task_id, run=run.id,
                  decision_log_version=decisions.version(ch["id"]))
     if not dec.allowed:
@@ -242,7 +252,14 @@ def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, require
 
 
 def _knowledge_context(run: Run, query: str) -> str:
+    """The Context step. Same policy decision as the search_knowledge tool (allowlist, autonomy, kill switch), so
+    policy.toml alone decides which agents see retrieved code."""
     if not query:
+        return ""
+    dec = policy.check(run.agent, "search_knowledge", {}, run.change, run.cell)
+    if not dec.allowed:
+        audit.record(run.agent, "policy.deny", run.change["id"], tool="search_knowledge", step="context", rule=dec.rule,
+                     reason=dec.reason, task=run.task_id, run=run.id)
         return ""
     from ..rag.integration import knowledge
     block = knowledge().context(run.cell, query, f"{run.agent}:{run.id}", run.change["id"])
