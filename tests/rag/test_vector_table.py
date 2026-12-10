@@ -1,5 +1,5 @@
 """VectorTable on real Postgres: table shape, indexes, dense + keyword search, filters, delete, and the
-PGVectorStore 0.10.0 behaviours that RAG-PLAN.md section 7.1 said to verify (each pinned by a test here)."""
+PGVectorStore 0.10.0 behaviours that RAG-PLAN.md Appendix A.7.1 said to verify (each pinned by a test here)."""
 import logging
 
 import pytest
@@ -213,7 +213,7 @@ def test_keyword_search_does_not_stem(words):
 
 
 def test_keyword_search_does_not_split_camel_case(words):
-    # Known gap from RAG-PLAN.md 6.2: "restore pvc" finds restore_pvc but not restorePvc.
+    # Known gap from RAG-PLAN.md Appendix A.6.2: "restore pvc" finds restore_pvc but not restorePvc.
     hits = set(sparse(words, "restore pvc"))
     assert "snake" in hits and "mixed" not in hits
 

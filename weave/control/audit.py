@@ -51,7 +51,16 @@ def _write_anchor(seq: int, h: str):
     f = _anchor_file()
     tmp = f.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps({"seq": seq, "hash": h, "db": str(config.DB_FILE)}))
-    os.replace(tmp, f)
+    # On Windows a rename onto a file that someone has open for a moment (verify() reading it, a virus scanner)
+    # fails with PermissionError. Retry for up to ~2 s, then let the error through: the anchor must not go stale.
+    for attempt in range(100):
+        try:
+            os.replace(tmp, f)
+            return
+        except PermissionError:
+            if attempt == 99:
+                raise
+            time.sleep(0.02)
 
 
 def record(actor: str, kind: str, change_id: str = "", /, **data) -> str:

@@ -43,7 +43,7 @@ def _sig(text: str) -> str:
 
 def _python(path, src, nodes, edges, calls):
     try:
-        tree = ast.parse(src)
+        tree = ast.parse(src.removeprefix("\ufeff"))  # ast rejects a UTF-8 BOM; line numbers are unaffected
     except SyntaxError:
         return
     fid = f"file:{path}"

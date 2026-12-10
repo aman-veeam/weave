@@ -54,12 +54,12 @@ can only stop at a gate, never pass one.**
 ```powershell
 uv sync                                        # Python 3.12 environment from uv.lock
 docker build -t weave-sandbox:py312 sandbox/   # once: container that runs agent-written code
-uv run python -m weave demo-init               # demo repo C:\weave-data\repos\k8s-restore + code graph
+uv run python -m weave demo-init               # clones the RW-AMER-PROD-TEST cell repos + code graphs
 uv run python -m weave web                     # prints a single-use login URL; open it once
 uv run python -m pytest tests -q               # 74 offline tests, no model calls
 ```
 
-In the console: upload `demo/specs/pvc-single-restore.md`, then follow the gates. Watch agents at `/live`.
+In the console: upload `demo/specs/oidc-discovery-endpoints.md`, then follow the gates. Watch agents at `/live`.
 `demo/specs/injected-spec.md` contains a prompt-injection attempt, to show the guardrails.
 
 Model access: if `ANTHROPIC_API_KEY` is set, WEAVE uses the Anthropic SDK. Otherwise it runs `claude -p`
@@ -136,8 +136,7 @@ AIfluence/                      project folder (kept its old name; the package i
   policy.toml                   policy rules (autonomy, tool allow-lists, risk profiles, deny/restricted paths)
   cells.toml                    cell registry (repo, write scopes, checks, sandbox)
   sandbox/Dockerfile            image that runs agent-written code
-  demo/k8s-restore/             demo repo template (copied by demo-init)
-  demo/specs/                   sample specs
+  demo/specs/                   sample specs for the RW-AMER-PROD-TEST cells
   tests/                        offline test suites
   weave/
     __main__.py                 CLI: web, demo-init, mcp, verify, graph, prune, fetch-models, reindex, search
@@ -181,7 +180,7 @@ Data lives **outside OneDrive** so specs, code and traces are never synced by ac
 |---|---|
 | `C:\weave-data\weave.db` | control-plane database (`WEAVE_HOME` overrides the folder) |
 | `C:\weave-data\worktrees\<change>` | one git worktree per change |
-| `C:\weave-data\repos\k8s-restore` | demo repo |
+| `C:\weave-data\repos\auth-service`, `data-pipeline` | cell repos cloned from RW-AMER-PROD-TEST (push disabled) |
 | `C:\weave-data\knowledge\` | design-doc store, vector index, local models |
 | `%LOCALAPPDATA%\weave-keys\` | audit HMAC key and head anchor (`WEAVE_KEYS` overrides) |
 

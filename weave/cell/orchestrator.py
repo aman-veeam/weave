@@ -180,6 +180,13 @@ def _cis_text(ch) -> str:
             f"callers {imp.get('callers')}, tests {imp.get('tests')}\nResolved entities: {c.get('resolved_entities')}")
 
 
+def _query(ch, *extra) -> str:
+    """What the Context step retrieves for an agent: the CIS feature and requirements, plus role-specific text."""
+    c = ch["cis"]
+    parts = [str(c.get("feature", "")), *(str(r.get("text", "")) for r in c["requirements"][:5]), *map(str, extra)]
+    return " ".join(p for p in parts if p)[:2000]
+
+
 def _plan(ch, feedback: str = ""):
     cell = cells.get(ch["cell"])
     wt = cell["repo"]  # the planner reads the base checkout; it holds no write tools
@@ -188,7 +195,7 @@ def _plan(ch, feedback: str = ""):
     task = _cis_text(ch) + (f"\n\nThe engineer rejected the previous plan with this feedback:\n{feedback}" if feedback else "")
     tier = policy.risk_profile(ch["risk"]).get("plan_tier", "default")
     plan = agents.run_agent(agents.Run(ch, cell, "planner", "plan", wt), prompt, task, agents.PLAN_SCHEMA,
-                            required=("tasks",), tier=tier)
+                            required=("tasks",), tier=tier, context_query=_query(ch))
     plan = schema.plan(plan)
     tasks = plan["tasks"]
     covered = {r for t in tasks for r in t.get("requirements", [])}
@@ -263,7 +270,8 @@ def step_building(ch):
             task = base_task + f"\n\nYOUR TASK {t['id']}: {t.get('title')}\nFiles: {t.get('files', [])}\n" \
                                f"Requirements: {t.get('requirements', [])}"
             rep = agents.run_agent(agents.Run(ch, cell, "development", t["id"], wt, t.get("files", [])), prompt, task, agents.DEV_SCHEMA,
-                                   required=("summary",))
+                                   required=("summary",),
+                                   context_query=_query(ch, t.get("title", ""), *t.get("files", [])))
             rep = schema.report(rep, list_keys=("files", "decisions", "assumptions", "known_gaps", "responses"),
                                 dict_keys=("requirements", "confidence"))
             log(ch["id"], "development", "handoff", {**rep, "round": ch["round"], "task": t["id"]})
@@ -278,7 +286,9 @@ def step_building(ch):
         task += "\n\nCommitted decisions:\n" + agents.wrap("the decision log (agent-authored)", decisions.render(ch["id"]))
         rep = agents.run_agent(agents.Run(ch, cell, "test", f"R{ch['round']}-test", wt,
                                            [f for t in tasks for f in t.get("files", [])]), prompt, task,
-                               agents.TEST_SCHEMA, required=("summary",))
+                               agents.TEST_SCHEMA, required=("summary",),
+                               context_query=_query(ch, "tests for", *(f"{a.get('given')} {a.get('when')} {a.get('then')}"
+                                                                           for a in ch["cis"]["acceptance"][:4])))
         rep = schema.report(rep, list_keys=("tests", "expected_failures", "notes"), dict_keys=("requirements",))
         log(ch["id"], "test", "handoff", {**rep, "round": ch["round"], "task": "test"})
 
@@ -377,7 +387,7 @@ def step_reviewing(ch):
     def review():
         return agents.run_agent(agents.Run(ch, cell, "review", f"R{ch['round']}-review", wt, files),
                                 agents.REVIEW.format(header=agents.header(cell, ch)), ctx, agents.REVIEW_SCHEMA,
-                                required=("verdict", "findings"))
+                                required=("verdict", "findings"), context_query=_query(ch, *files[:10]))
 
     def validate():
         extra = (f"\n\nTRACEABILITY MATRIX (deterministic):\n{json.dumps(matrix, indent=1)}\n\nCHECK RESULTS:\n" +
@@ -385,7 +395,7 @@ def step_reviewing(ch):
                  f"\n\nFiles changed outside the CIS impact set and plan: {creep or 'none'}")
         return agents.run_agent(agents.Run(ch, cell, "validator", f"R{ch['round']}-validate", wt, files),
                                 agents.VALIDATE.format(header=agents.header(cell, ch)), ctx + extra,
-                                agents.VALIDATE_SCHEMA, required=("requirements",))
+                                agents.VALIDATE_SCHEMA, required=("requirements",), context_query=_query(ch))
 
     with ThreadPoolExecutor(2) as ex:  # verdicts are never cached; both run fresh every round
         fr, fv = ex.submit(review), ex.submit(validate)
@@ -507,6 +517,7 @@ def approve_g3(cid: str, comment: str = ""):
         raise GateError("Merge failed: main has moved and conflicts with this branch. Your checkout was left unchanged.")
     audit.record(human(), "change.merged", cid, into=base, sha=workspace.head_sha(repo))
     codegraph.build(cell)  # knowledge update on merge: the graph follows main
+    _rag().sync_cell_async(cell)  # ...and so does the vector index (re-index the merged files)
     set_status(cid, "merged", f"Merged into {base} by {human()}", human())
 
 
@@ -574,8 +585,13 @@ def retry(cid: str):
     start(cid)
 
 
+def _rag():
+    from ..rag.integration import knowledge  # heavy import, loaded on first use
+    return knowledge()
+
+
 def watch_knowledge(interval: float = 15.0):
-    """Keep every cell's graph on main@HEAD: a new commit (merge, push, pull) rebuilds it and emits CDC."""
+    """Keep every cell's graph and vector index on main@HEAD: a new commit (merge, push, pull) rebuilds them."""
     last_error: dict[str, str] = {}
 
     def loop():
@@ -583,6 +599,7 @@ def watch_knowledge(interval: float = 15.0):
             for cell in cells.all_cells().values():
                 try:
                     codegraph.build(cell)  # no-op unless the base branch moved
+                    _rag().sync_cell(cell)  # same for the vector index; no-op when RAG is off or unchanged
                     last_error.pop(cell["id"], None)
                 except Exception as e:  # repo missing or busy: report once per distinct error, keep watching
                     if last_error.get(cell["id"]) != str(e):

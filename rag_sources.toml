@@ -1,0 +1,39 @@
+# Repositories the WEAVE knowledge service indexes (python -m weave rag-ingest).
+# checkout_dir: relative paths live under WEAVE_HOME (C:\weave-data), outside OneDrive.
+# branches: glob patterns over remote branch names; "*" = every branch.
+checkout_dir = "repos/rw"
+
+[[repos]]
+name = "auth-service"
+url = "https://github.com/RW-AMER-PROD-TEST/auth-service.git"
+branches = ["*"]
+
+[[repos]]
+name = "payments-api"
+url = "https://github.com/RW-AMER-PROD-TEST/payments-api.git"
+branches = ["*"]
+
+[[repos]]
+name = "web-storefront"
+url = "https://github.com/RW-AMER-PROD-TEST/web-storefront.git"
+branches = ["*"]
+
+[[repos]]
+name = "data-pipeline"
+url = "https://github.com/RW-AMER-PROD-TEST/data-pipeline.git"
+branches = ["*"]
+
+[[repos]]
+name = "infra-terraform"
+url = "https://github.com/RW-AMER-PROD-TEST/infra-terraform.git"
+branches = ["*"]
+
+[[repos]]
+name = "mobile-app"   # private repository: git uses your GitHub login (gh auth)
+url = "https://github.com/RW-AMER-PROD-TEST/mobile-app.git"
+branches = ["*"]
+
+[[repos]]
+name = "pd-compare-lab"
+url = "https://github.com/RW-AMER-PROD-TEST/pd-compare-lab.git"
+branches = ["*"]

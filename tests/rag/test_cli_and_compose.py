@@ -41,11 +41,11 @@ def test_migrate_and_status_when_postgres_is_unreachable(admin_settings):
 def test_status_before_and_after_migrate(fresh_db):
     s = fresh_db.settings
     before = cli.status(s)
-    assert "reachable, version 16." in before and "pgvector: not installed" in before and "Migrations applied: [] of [1]" in before
-    assert cli.migrate(s) == "Applied migrations: [1]"
+    assert "reachable, version 16." in before and "pgvector: not installed" in before and "Migrations applied: [] of [1, 2]" in before
+    assert cli.migrate(s) == "Applied migrations: [1, 2]"
     assert cli.migrate(s) == "Database is up to date."
     after = cli.status(s)
-    assert "pgvector: 0.8.1, pg_trgm: 1.6" in after and "Migrations applied: [1] of [1]" in after and "Indexed repos: 0" in after
+    assert "pgvector: 0.8.1, pg_trgm: 1.6" in after and "Migrations applied: [1, 2] of [1, 2]" in after and "Indexed repos: 0" in after
 
 
 def test_status_lists_indexed_repos(migrated_db):
@@ -65,8 +65,8 @@ def test_command_line_entry_point(fresh_db):
         assert r.returncode == 0, r.stderr
         return r.stdout
 
-    assert "Applied migrations: [1]" in run("rag-migrate")
-    assert "Migrations applied: [1] of [1]" in run("rag-status")
+    assert "Applied migrations: [1, 2]" in run("rag-migrate")
+    assert "Migrations applied: [1, 2] of [1, 2]" in run("rag-status")
 
 
 # ---- docker-compose.yml ----------------------------------------------------------------------------------------

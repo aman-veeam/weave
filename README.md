@@ -23,15 +23,24 @@ Low-risk changes take the fast lane: G1 and G2 become one approval.
 ```powershell
 uv sync
 docker build -t weave-sandbox:py312 sandbox/   # once: the container that runs agent-written code (checks, tests)
-uv run python -m weave demo-init       # demo Kubernetes repo in C:\weave-data\repos\k8s-restore + code graph
+uv run python -m weave demo-init       # clones the cells' test repos into C:\weave-data\repos + code graphs
 uv run python -m weave web             # open the printed URL once (single use; it sets your session cookie)
 ```
 
-In the console, upload `demo/specs/pvc-single-restore.md` (the design doc's example: restore one PVC by snapshot
-ID). Then follow the gates, and watch `/live` while agents work. To demo the guardrails, upload
-`demo/specs/injected-spec.md`. It contains a prompt-injection attempt, which the input guardrail and the quarantined
-extractor both flag on the G1 page. (It still classes as high risk: `restore_all` is called by the public REST v1
-file, so no fast lane.)
+Test repos: the [RW-AMER-PROD-TEST](https://github.com/RW-AMER-PROD-TEST) GitHub org. Its Python repos are the
+agent cells (`auth-service`, `data-pipeline` in `cells.toml`); all seven repos feed the RAG index
+(`rag_sources.toml`). WEAVE merges approved changes into the local clone only; push is disabled in those clones.
+The test suite clones them too, so it needs network access to github.com.
+
+Agents use the RAG index (Postgres from `docker compose up -d`, models from `rag-fetch-models`, index from
+`rag-ingest`). Each agent gets cited code and docs for its task, plus a `search_knowledge` tool. Intake attaches
+related passages to the CIS, and merges re-index the cell's main. Without Postgres or the models, agents simply
+run without it; `WEAVE_RAG=0` turns it off. How other parts of WEAVE use it (identity, policy, secrets): RAG-PLAN.md Part 1.
+
+In the console, upload `demo/specs/oidc-discovery-endpoints.md` (auth-service: advertise the token endpoint and
+scopes) or `demo/specs/nightly-load-row-count.md` (data-pipeline). Then follow the gates, and watch `/live` while
+agents work. To demo the guardrails, upload `demo/specs/injected-spec.md`. It contains a prompt-injection attempt,
+which the input guardrail and the quarantined extractor both flag on the G1 page.
 
 Model backend (picked automatically, override with `WEAVE_BACKEND`):
 - `claude-cli`: runs `claude -p` with **all tools disabled** in an empty temp directory, so it uses your

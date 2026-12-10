@@ -17,7 +17,25 @@ dependencies = [
     "anthropic>=1",
     "pytest>=9.2.0",
     "llama-index-vector-stores-postgres>=0.10.0",
+    "torch>=2.15.0",
+    "sentence-transformers>=6.3.0",
+    "transformers>=5.24.1",
+    "llama-index-embeddings-huggingface>=0.9.0",
+    "tree-sitter>=0.27.0",
+    "tree-sitter-language-pack<1.0",
 ]
 
 [tool.uv]
 package = false
+
+[tool.pytest.ini_options]
+markers = ["models: loads the real Qwen models (slow on CPU); deselect with -m 'not models'"]
+
+# CPU-only PyTorch (decided 2026-12-09): explicit index so torch can never resolve to the multi-GB CUDA build.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

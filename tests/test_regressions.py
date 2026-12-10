@@ -24,6 +24,30 @@ def _change(cell, status, **cols):
 
 # ---- audit -------------------------------------------------------------------------------------------------------
 
+def test_audit_survives_a_briefly_open_anchor_file():
+    """Windows: os.replace onto a file someone has open fails with PermissionError. That once marked a whole change
+    'failed' (seen in test_e2e). record() now retries until the reader lets go."""
+    import os
+    import threading
+    audit.record("test", "anchor.setup")
+    anchor = audit._anchor_file()
+    held = open(anchor, encoding="utf-8")  # noqa: SIM115 - held open across a timer; no FILE_SHARE_DELETE, like verify()
+    try:
+        if os.name == "nt":  # prove the test really reproduces the problem before checking the fix
+            probe = anchor.with_suffix(".probe")
+            probe.write_text("{}")
+            with pytest.raises(PermissionError):
+                os.replace(probe, anchor)
+            probe.unlink()
+        threading.Timer(0.3, held.close).start()
+        audit.record("test", "anchor.while_open")
+    finally:
+        held.close()
+    ok, _, why = audit.verify()
+    assert ok, why
+    assert json.loads(anchor.read_text())["seq"] == db.one("SELECT MAX(seq) m FROM audit")["m"]
+
+
 def test_audit_detects_truncation():
     for i in range(3):
         audit.record("t", "unit.trunc", "", i=i)
@@ -66,17 +90,17 @@ def test_anthropic_style_keys_are_redacted():
 
 def test_search_and_listing_never_show_denied_or_restricted_files(cell):
     repo = Path(cell["repo"])
-    (repo / "src" / "secrets").mkdir(parents=True, exist_ok=True)
+    (repo / "app" / "secrets").mkdir(parents=True, exist_ok=True)
     (repo / ".env").write_text("TOKEN_MARK=1\n")
-    (repo / "src" / "secrets" / "k.py").write_text("TOKEN_MARK = 2\n")
+    (repo / "app" / "secrets" / "k.py").write_text("TOKEN_MARK = 2\n")
     try:
         assert "no matches" in workspace.search_code(repo, "TOKEN_MARK")
         listing = workspace.list_files(repo)
-        assert ".env" not in listing.split("\n") and "src/secrets/k.py" not in listing
+        assert ".env" not in listing.split("\n") and "app/secrets/k.py" not in listing
     finally:
         (repo / ".env").unlink()
-        (repo / "src" / "secrets" / "k.py").unlink()
-        (repo / "src" / "secrets").rmdir()
+        (repo / "app" / "secrets" / "k.py").unlink()
+        (repo / "app" / "secrets").rmdir()
 
 
 def test_tool_output_cannot_close_the_untrusted_envelope():
@@ -152,6 +176,13 @@ def test_ripple_reaches_callers_of_a_removed_function():
     assert len(after) < len(bus.read(0, topic_prefix="kg.node.changed", limit=1000))
 
 
+def test_graph_parses_files_that_start_with_a_byte_order_mark():
+    """Every RW-AMER-PROD-TEST file starts with a UTF-8 BOM; ast.parse rejects U+FEFF, which used to leave the
+    file with no symbols at all (the SyntaxError was swallowed)."""
+    nodes, _ = codegraph._extract([("app/oidc.py", "\ufeffISSUER = 1\n\n\ndef discovery_document():\n    return {}\n")])
+    assert ("py:app/oidc.py::discovery_document", 4) in [(n[0], n[4]) for n in nodes]
+
+
 def test_graph_parse_is_not_quadratic():
     src = "\n".join(f"def f{i}(x):\n    return x + {i}\n" for i in range(4000))
     t = time.time()
@@ -214,7 +245,7 @@ def test_snapshot_excludes_ignored_files_and_secrets(tmp_path):
 
 def test_agents_cannot_write_git_metadata_files(cell):
     from weave.control import policy
-    for path in ("tests/.gitignore", "src/.gitattributes", "src/restore/.gitignore"):
+    for path in ("tests/.gitignore", "app/.gitattributes", "app/sub/.gitignore"):
         assert not policy.check("test" if path.startswith("tests") else "development", "write_file", {"path": path},
                                 {"id": "x", "ceiling": 3}, cell).allowed, path
 
@@ -233,7 +264,7 @@ def test_conversation_tag_cannot_be_closed_by_data():
 
 
 def test_odd_report_shapes_do_not_crash_review_or_console(cell):
-    val = schema.report({"requirements": [], "scope_creep": [{"file": "src/x.py"}], "constraint_violations": [None, 3]},
+    val = schema.report({"requirements": [], "scope_creep": [{"file": "app/x.py"}], "constraint_violations": [None, 3]},
                         list_keys=("requirements",), str_keys=("scope_creep", "constraint_violations"))
     assert all(isinstance(x, str) for x in val["scope_creep"] + val["constraint_violations"])
     cid = _change(cell, "reviewing", plan=json.dumps({"tasks": []}))
