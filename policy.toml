@@ -1,6 +1,6 @@
 # WEAVE policy. Deny by default: an agent may only use a tool listed here, at or below its effective autonomy.
 # Effective autonomy = min(agent max_level, CIS ceiling, cell max_level). Change this file by reviewed PR only.
-version = "2026-10-29.1"
+version = "2026-12-10.1"
 
 # Minimum autonomy level each tool needs. L0 observe, L1 suggest, L2 draft, L3 act in sandbox, L4/L5 off in v1.
 [autonomy]
@@ -10,6 +10,7 @@ search_code = 0
 find_symbol = 0
 callers_of = 0
 search_designs = 0
+search_knowledge = 0
 read_decisions = 0
 finish = 0
 propose_decision = 1
@@ -23,25 +24,25 @@ tools = []
 
 [agents.planner]
 max_level = 2
-tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs", "read_decisions", "finish"]
+tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs", "search_knowledge", "read_decisions", "finish"]
 
 [agents.development]
 max_level = 2
-tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs", "read_decisions",
+tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs", "search_knowledge", "read_decisions",
          "propose_decision", "write_file", "replace_in_file", "finish"]
 
 [agents.test]
 max_level = 3
-tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "read_decisions",
+tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_knowledge", "read_decisions",
          "propose_decision", "write_file", "replace_in_file", "run_tests", "finish"]
 
 [agents.review]   # L1: comment only, never writes
 max_level = 1
-tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs", "read_decisions", "finish"]
+tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs", "search_knowledge", "read_decisions", "finish"]
 
 [agents.validator]   # L1: comment and block, never writes
 max_level = 1
-tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "read_decisions", "finish"]
+tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_knowledge", "read_decisions", "finish"]
 
 [agents.broadcast]   # rules + small-model judge for decision conflicts; delivers context refreshes, holds no tools
 max_level = 1

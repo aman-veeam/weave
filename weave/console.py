@@ -171,6 +171,8 @@ def _cis_html(ch) -> str:
     ents = "".join(f"<li>{e(k)} &rarr; <code>{e(', '.join(v))}</code></li>" for k, v in c.get("resolved_entities", {}).items())
     designs = "".join(f'<li><b>{e(d["title"])} &gt; {e(d["section"])}</b> v{d["version"]}<br><span class="muted">{e(d["text"][:300])}</span></li>'
                       for d in c.get("designs", []))
+    code = "".join(f'<li><code>{e(str(k.get("citation", "")))}</code><br><span class="muted">{e(str(k.get("text", ""))[:300])}</span></li>'
+                   for k in c.get("knowledge", []) if isinstance(k, dict))
     warn = "".join(f'<div class="banner bad">{e(w)}</div>' for w in c.get("warnings", []))
     qs = "".join(f"<li>{e(q)}</li>" for q in c.get("questions", []))
     return (f'{warn}<table class="kv"><tr><td>Feature</td><td>{e(str(c.get("feature")))}</td></tr>'
@@ -189,7 +191,8 @@ def _cis_html(ch) -> str:
             f'<p class="small">Files: {e(", ".join(imp.get("files", [])) or "-")}<br>Callers: {e(", ".join(imp.get("callers", [])) or "-")}'
             f'<br>Tests: {e(", ".join(imp.get("tests", [])) or "-")}</p>'
             + (f"<h4>Open questions</h4><ul>{qs}</ul>" if qs else "")
-            + (f"<h4>Related design docs</h4><ul>{designs}</ul>" if designs else ""))
+            + (f"<h4>Related design docs</h4><ul>{designs}</ul>" if designs else "")
+            + (f"<h4>Related code and docs (knowledge service)</h4><ul>{code}</ul>" if code else ""))
 
 
 def _plan_html(ch) -> str:

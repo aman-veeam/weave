@@ -6,48 +6,41 @@ from weave import config, db
 from weave.cell import orchestrator, workspace
 from weave.control import audit, bus, gateway
 
-SPEC = (config.ROOT / "demo" / "specs" / "pvc-single-restore.md").read_bytes()
+SPEC = (config.ROOT / "demo" / "specs" / "oidc-discovery-endpoints.md").read_bytes()
+TARGET = "app/oidc.py"  # in RW-AMER-PROD-TEST/auth-service
 
-CIS = {"title": "Single PVC restore", "workload": "Kubernetes", "platform": "Linux agent", "feature": "Restore one PVC",
-       "change_type": "feature",
-       "requirements": [{"id": "R1", "text": "Restore a single PVC by snapshot ID and PVC name", "must": True, "source": ["S5"]},
-                        {"id": "R2", "text": "Skip a PVC whose checksum already matches", "must": True, "source": ["S6"]}],
-       "acceptance": [{"requirement": "R1", "given": "snapshot snap-1", "when": "restore logs", "then": "only logs restored", "source": ["S5"]},
-                      {"requirement": "R2", "given": "identical PVC", "when": "restore", "then": "unchanged", "source": ["S6"]}],
-       "constraints": [{"text": "No breaking change to REST v1", "source": ["S10"]}], "out_of_scope": [],
-       "entities": ["PvcRestorer", "restore_all", "restore_namespace"], "questions": [], "warnings": []}
+CIS = {"title": "OIDC discovery endpoints", "workload": "Authentication", "platform": "Python service",
+       "feature": "Advertise token endpoint and scopes", "change_type": "feature",
+       "requirements": [{"id": "R1", "text": "Discovery document includes token_endpoint = issuer + /oauth2/token", "must": True, "source": ["S5"]},
+                        {"id": "R2", "text": "Discovery document lists scopes_supported openid, profile, email", "must": True, "source": ["S6"]}],
+       "acceptance": [{"requirement": "R1", "given": "the default issuer", "when": "discovery_document()", "then": "token_endpoint set", "source": ["S5"]},
+                      {"requirement": "R2", "given": "the default issuer", "when": "discovery_document()", "then": "three scopes", "source": ["S6"]}],
+       "constraints": [{"text": "discovery_document keeps its name and takes no arguments", "source": ["S9"]}], "out_of_scope": [],
+       "entities": ["discovery_document"], "questions": [], "warnings": []}
 
-NEW_METHOD = '''        return restored
-
-    def restore_one(self, snapshot_id: str, pvc_name: str) -> str:
-        """Restore one PVC from the snapshot. Returns "restored" or "unchanged"."""
-        snap = self.catalog.find(snapshot_id)
-        backup = next((b for b in snap.pvcs if b.name == pvc_name), None)
-        if backup is None:
-            raise RestoreError(f"PVC {pvc_name} is not in snapshot {snapshot_id}")
-        current = self.cluster.get_pvc(snap.namespace, pvc_name)
-        if current and current.data_checksum == backup.data_checksum:
-            return "unchanged"
-        self.cluster.delete_pvc(snap.namespace, pvc_name)
-        self.cluster.create_pvc(Pvc(snap.namespace, pvc_name, backup.size_gib, backup.data_checksum))
-        return "restored"
+OLD_RETURN = '    return {"issuer": ISSUER, "jwks_uri": f"{ISSUER}/.well-known/jwks.json"}\n'
+NEW_RETURN = '''    """OpenID Provider metadata for the discovery endpoint."""
+    return {
+        "issuer": ISSUER,
+        "jwks_uri": f"{ISSUER}/.well-known/jwks.json",
+        "token_endpoint": f"{ISSUER}/oauth2/token",
+        "scopes_supported": ["openid", "profile", "email"],
+    }
 '''
 
-TESTS = '''from restore.k8s.cluster import Pvc
+TESTS = '''from app.oidc import ISSUER, discovery_document
 
 
-def test_r1_restore_single_pvc(restorer, cluster):
-    """R1: only the named PVC is restored."""
-    assert restorer.restore_one("snap-1", "logs") == "restored"
-    assert cluster.get_pvc("billing", "db-data") is None
+def test_r1_token_endpoint():
+    """R1: the token endpoint is advertised under the issuer."""
+    assert discovery_document()["token_endpoint"] == f"{ISSUER}/oauth2/token"
 
 
-def test_r2_skip_identical(restorer, cluster):
-    """R2: identical checksum is skipped."""
-    cluster.create_pvc(Pvc("billing", "logs", 5, "beef01"))
-    writes = cluster.writes
-    assert restorer.restore_one("snap-1", "logs") == "unchanged"
-    assert cluster.writes == writes
+def test_r2_scopes_supported():
+    """R2: exactly these scopes, in this order; existing fields unchanged."""
+    doc = discovery_document()
+    assert doc["scopes_supported"] == ["openid", "profile", "email"]
+    assert doc["jwks_uri"] == f"{ISSUER}/.well-known/jwks.json"
 '''
 
 
@@ -67,45 +60,40 @@ class FakeModel:
             return json.dumps(CIS), 1000, 500, 0.01
         if "Role: Planner" in system:
             return act(("finish", {"tasks": [
-                {"id": "T1", "agent": "development", "title": "Add restore_one", "requirements": ["R1", "R2"],
-                 "files": ["src/restore/k8s/pvc.py"], "depends_on": []},
+                {"id": "T1", "agent": "development", "title": "Extend discovery document", "requirements": ["R1", "R2"],
+                 "files": [TARGET], "depends_on": []},
                 {"id": "T2", "agent": "test", "title": "Acceptance tests", "requirements": ["R1", "R2"],
-                 "files": ["tests/test_single_restore.py"], "depends_on": []}],
-                "contracts": [{"name": "PvcRestorer.restore_one", "signature": "restore_one(snapshot_id, pvc_name) -> str",
-                               "semantics": "returns restored|unchanged; RestoreError if PVC not in snapshot"}],
-                "design_notes": "Reuse catalog.find", "risks": []})), 800, 300, 0.01
+                 "files": ["tests/test_discovery.py"], "depends_on": []}],
+                "contracts": [{"name": "discovery_document", "signature": "discovery_document() -> dict",
+                               "semantics": "adds token_endpoint and scopes_supported; issuer and jwks_uri unchanged"}],
+                "design_notes": "Build on ISSUER", "risks": []})), 800, 300, 0.01
         if "Role: Development agent" in system:
             if turn == 0:
-                return act(("read_file", {"path": "src/restore/k8s/pvc.py"}),
+                return act(("read_file", {"path": TARGET}),
                            ("write_file", {"path": "tests/sneaky.py", "content": "x = 1\n"}),  # must be denied
-                           ("replace_in_file", {"path": "src/restore/k8s/pvc.py",
-                                                "old": "from restore.k8s.cluster import FakeCluster, Pvc\n",
-                                                "new": "from restore.errors import RestoreError\n"
-                                                       "from restore.k8s.cluster import FakeCluster, Pvc\n"}),
-                           ("replace_in_file", {"path": "src/restore/k8s/pvc.py", "old": "        return restored\n",
-                                                "new": NEW_METHOD})), 900, 400, 0.01
+                           ("replace_in_file", {"path": TARGET, "old": OLD_RETURN, "new": NEW_RETURN})), 900, 400, 0.01
             if "ROUND 2" in messages[0]["content"] and turn == 1:
-                return act(("replace_in_file", {"path": "src/restore/k8s/pvc.py",
-                                                "old": '        """Restore one PVC from the snapshot.',
-                                                "new": '        """Restore one PVC from the snapshot (incremental).'})), 900, 100, 0.01
-            return act(("finish", {"summary": "added restore_one",
-                                   "requirements": {"R1": "src/restore/k8s/pvc.py restore_one", "R2": "src/restore/k8s/pvc.py checksum skip"},
-                                   "files": ["src/restore/k8s/pvc.py"]})), 500, 200, 0.01
+                return act(("replace_in_file", {"path": TARGET,
+                                                "old": '    """OpenID Provider metadata for',
+                                                "new": '    """OpenID Provider metadata (OpenID Connect Discovery 1.0) for'})), 900, 100, 0.01
+            return act(("finish", {"summary": "extended discovery_document",
+                                   "requirements": {"R1": f"{TARGET} token_endpoint", "R2": f"{TARGET} scopes_supported"},
+                                   "files": [TARGET]})), 500, 200, 0.01
         if "Role: Test agent" in system:
             if turn == 0:
-                return act(("write_file", {"path": "tests/test_single_restore.py", "content": TESTS})), 700, 300, 0.01
-            return act(("finish", {"summary": "2 tests", "tests": [{"name": "test_r1_restore_single_pvc", "requirement": "R1"}]})), 300, 100, 0.01
+                return act(("write_file", {"path": "tests/test_discovery.py", "content": TESTS})), 700, 300, 0.01
+            return act(("finish", {"summary": "2 tests", "tests": [{"name": "test_r1_token_endpoint", "requirement": "R1"}]})), 300, 100, 0.01
         if "Role: Code Review agent" in system:
             self.reviews += 1
             if self.reviews == 1:  # first round: force one loop back to Development
                 return act(("finish", {"verdict": "request_changes", "summary": "docstring", "findings": [
-                    {"id": "F1", "severity": "major", "file": "src/restore/k8s/pvc.py", "line": 22,
-                     "comment": "say it is incremental", "suggestion": "mention incremental"}]})), 900, 200, 0.01
+                    {"id": "F1", "severity": "major", "file": TARGET, "line": 5,
+                     "comment": "name the spec it follows", "suggestion": "mention OpenID Connect Discovery 1.0"}]})), 900, 200, 0.01
             return act(("finish", {"verdict": "approve", "summary": "fine", "findings": []})), 900, 100, 0.01
         if "Role: Requirements Validator" in system:
             return act(("finish", {"summary": "all met", "requirements": [
-                {"id": "R1", "verdict": "met", "evidence": ["tests/test_single_restore.py:4"]},
-                {"id": "R2", "verdict": "met", "evidence": ["tests/test_single_restore.py:10"]}]})), 900, 200, 0.01
+                {"id": "R1", "verdict": "met", "evidence": ["tests/test_discovery.py:4"]},
+                {"id": "R2", "verdict": "met", "evidence": ["tests/test_discovery.py:9"]}]})), 900, 200, 0.01
         raise AssertionError("unexpected prompt: " + system[:200])
 
 
@@ -123,11 +111,12 @@ def test_full_change_through_all_gates(cell, monkeypatch):
     fake = FakeModel()
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, fake)
 
-    cid = orchestrator.submit("pvc-single-restore.md", SPEC)
+    cid = orchestrator.submit("oidc-discovery-endpoints.md", SPEC)
     ch = wait(cid)
     assert ch["status"] == "await_g1", ch["note"]
-    assert ch["risk"] == "high"  # api.py (public REST v1) is in the blast radius
-    assert ch["ceiling"] == 2 and "src/restore/api.py" in ch["cis"]["impact"]["files"]
+    assert ch["cell"] == "auth-service"  # routed from the CIS workload, not chosen by hand
+    assert ch["risk"] == "medium"  # a feature; nothing calls discovery_document, so app/main.py is not in the radius
+    assert ch["ceiling"] == 3 and ch["cis"]["impact"]["files"] == [TARGET]
 
     orchestrator.approve_g1(cid)
     ch = wait(cid)
@@ -160,8 +149,12 @@ def test_full_change_through_all_gates(cell, monkeypatch):
     topics = {e["topic"] for e in bus.read(0, change_id=cid, limit=1000)}
     assert {"agent.spawn", "tool.call", "policy.deny", "model.call", "decision.committed", "gate.G3"} <= topics
     kg = bus.read(0, topic_prefix="kg.node.changed", limit=1000)
-    assert any(e["payload"]["cell"] == f"k8s-linux@{cid}" and "src/restore/k8s/pvc.py" in e["payload"]["files"] for e in kg)
-    assert any(e["payload"]["cell"] == "k8s-linux" and any("restore_one" in i for i in e["payload"]["added"]) for e in kg)
+    assert any(e["payload"]["cell"] == f"auth-service@{cid}" and TARGET in e["payload"]["files"] for e in kg)
+    main = [e["payload"] for e in kg if e["payload"]["cell"] == "auth-service"]
+    assert any(f"py:{TARGET}::discovery_document" in p["modified"] for p in main)
+    assert any("py:tests/test_discovery.py::test_r1_token_endpoint" in p["added"] for p in main)
+    oidc = (cell["repo"] / TARGET).read_bytes()
+    assert oidc.startswith(b"\xef\xbb\xbf") and b"\r\n" not in oidc  # agent edits keep the file's BOM and LF endings
 
 
 def test_kill_switch_stops_a_running_change(cell, monkeypatch):
@@ -169,7 +162,7 @@ def test_kill_switch_stops_a_running_change(cell, monkeypatch):
         time.sleep(0.5)
         return json.dumps(CIS), 10, 10, 0.0
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, slow)
-    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.")
+    cid = orchestrator.submit("spec.txt", b"Add a token endpoint to the OIDC discovery document.")
     orchestrator.kill(cid)
     ch = wait(cid)
     assert ch["status"] == "killed"
@@ -178,10 +171,10 @@ def test_kill_switch_stops_a_running_change(cell, monkeypatch):
 def test_broadcast_delivers_kg_changes_to_subscribed_runs(cell):
     from weave.cell import broadcast
     db.run("INSERT INTO runs(id,change_id,cell,agent,task,tier,level,status,started,subscriptions) "
-           "VALUES('r-sub','c-x','k8s-linux','test','t','default',2,'running',0,'[\"src/a.py\"]')")
+           "VALUES('r-sub','c-x','auth-service','test','t','default',2,'running',0,'[\"src/a.py\"]')")
     db.run("INSERT INTO runs(id,change_id,cell,agent,task,tier,level,status,started,subscriptions) "
-           "VALUES('r-other','c-x','k8s-linux','review','t','default',1,'running',0,'[\"src/b.py\"]')")
-    bus.publish("kg.node.changed", "c-x", "test", cell="k8s-linux@c-x", files=["src/a.py"], added=["py:src/a.py::f"],
+           "VALUES('r-other','c-x','auth-service','review','t','default',1,'running',0,'[\"src/b.py\"]')")
+    bus.publish("kg.node.changed", "c-x", "test", cell="auth-service@c-x", files=["src/a.py"], added=["py:src/a.py::f"],
                 modified=[], removed=[], sha="worktree:abc", source_run="r-writer")
     notes = broadcast.drain("r-sub")
     assert len(notes) == 1 and "src/a.py" in notes[0] and broadcast.drain("r-other") == []
@@ -194,7 +187,7 @@ def test_decision_conflicts_go_through_the_small_model_judge(cell, monkeypatch):
     verdict = {"conflict": False}
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: (json.dumps(verdict), 10, 5, 0.0))
     db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md) "
-           "VALUES('c-j','t','k8s-linux','building',0,0,'me','s','h','m')")
+           "VALUES('c-j','t','auth-service','building',0,0,'me','s','h','m')")
     assert decisions.propose("c-j", "implementation", ["retry"], "development", "use async retry")[0]
     assert decisions.propose("c-j", "implementation", ["retry"], "test", "retry is idempotent")[0]  # judged compatible
     verdict["conflict"] = True
