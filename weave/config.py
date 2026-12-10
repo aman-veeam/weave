@@ -50,6 +50,12 @@ AGENT_MAX_STEPS = 30        # model turns per agent task
 CHECK_TIMEOUT_S = 300
 TOOL_OUTPUT_CHARS = 12000   # tool results are cut to this before going back to the model
 
+# Knowledge service (RAG over the source repos) for agents, intake and merges. WEAVE_RAG=0 turns it off; if
+# Postgres or the models are missing it turns itself off and agents work without retrieved context.
+RAG_ENABLED = os.environ.get("WEAVE_RAG", "1") != "0"
+RAG_CONTEXT_TOKENS = 1500    # retrieved context put in front of each agent task (Qwen tokens)
+RAG_RETRY_S = 60             # after a failure, how long before trying to connect again
+
 # Local-only after install: no model download and no telemetry, except via `fetch-models`.
 if not os.environ.get("WEAVE_ALLOW_DOWNLOAD"):
     os.environ["HF_HUB_OFFLINE"] = "1"

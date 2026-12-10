@@ -114,11 +114,17 @@ def analyze(change: dict, extra_answers: str = "") -> dict:
                                                  for u in unresolved if re.fullmatch(r"[\w./:-]+", u)]
     cis.update(resolved_entities=resolved, impact=imp, risk=risk, risk_reasons=risk_why, ceiling=prof["ceiling"],
                budget_usd=prof["budget_usd"], sentences=sentences, source_sha=codegraph.stats(cell_id)["sha"],
-               designs=_designs(cis))
+               designs=_designs(cis), knowledge=_knowledge(cell, cis, change["id"]))
     audit.record("spec_analyst", "cis.drafted", change["id"], risk=risk, ceiling=prof["ceiling"],
                  requirements=len(cis["requirements"]), unresolved=unresolved, warnings=cis["warnings"])
     return {"cell": cell_id, "cis": cis, "risk": risk, "ceiling": prof["ceiling"], "budget": prof["budget_usd"],
             "title": (cis["title"] or change["title"])[:120]}
+
+
+def _knowledge(cell: dict, cis: dict, change_id: str) -> list[dict]:
+    """Grounding: related code and docs from the cell's indexed repo (empty if RAG is off or finds nothing)."""
+    from ..rag.integration import knowledge  # heavy import, loaded on first use
+    return knowledge().grounding(cell, cis, change_id)
 
 
 def _designs(cis: dict) -> list[dict]:

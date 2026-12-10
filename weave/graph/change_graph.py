@@ -154,7 +154,8 @@ def _develop(ch: dict):
         task = base_task + f"\n\nYOUR TASK {t['id']}: {t.get('title')}\nFiles: {t.get('files', [])}\n" \
                            f"Requirements: {t.get('requirements', [])}"
         rep = agents.run_agent(agents.Run(ch, cell, "development", t["id"], wt, t.get("files", [])), prompt, task,
-                               agents.DEV_SCHEMA, required=("summary",))
+                               agents.DEV_SCHEMA, required=("summary",),
+                               context_query=o._query(ch, t.get("title", ""), *t.get("files", [])))
         rep = schema.report(rep, list_keys=("files", "decisions", "assumptions", "known_gaps", "responses"),
                             dict_keys=("requirements", "confidence"))
         o.log(ch["id"], "development", "handoff", {**rep, "round": ch["round"], "task": t["id"]})
@@ -171,7 +172,9 @@ def _test(ch: dict):
     task += "\n\nCommitted decisions:\n" + agents.wrap("the decision log (agent-authored)", decisions.render(ch["id"]))
     rep = agents.run_agent(agents.Run(ch, cell, "test", f"R{ch['round']}-test", wt,
                                       [f for t in tasks for f in t.get("files", [])]), prompt, task,
-                           agents.TEST_SCHEMA, required=("summary",))
+                           agents.TEST_SCHEMA, required=("summary",),  # policy.toml denies Test the knowledge service
+                           context_query=o._query(ch, "tests for", *(f"{a.get('given')} {a.get('when')} {a.get('then')}"
+                                                                      for a in ch["cis"]["acceptance"][:4])))
     rep = schema.report(rep, list_keys=("tests", "expected_failures", "notes"), dict_keys=("requirements",))
     o.log(ch["id"], "test", "handoff", {**rep, "round": ch["round"], "task": "test"})
 
@@ -262,7 +265,7 @@ def review_node(state: ChangeState):
     c = _review_context(ch)
     rev = agents.run_agent(agents.Run(ch, c["cell"], "review", f"R{ch['round']}-review", c["wt"], c["files"]),
                            agents.REVIEW.format(header=agents.header(c["cell"], ch)), c["text"], agents.REVIEW_SCHEMA,
-                           required=("verdict", "findings"))
+                           required=("verdict", "findings"), context_query=o._query(ch, *c["files"][:10]))
     return {"review": schema.report(rev, list_keys=("findings",))}
 
 
@@ -275,7 +278,7 @@ def validate_node(state: ChangeState):
              f"\n\nFiles changed outside the CIS impact set and plan: {c['creep'] or 'none'}")
     val = agents.run_agent(agents.Run(ch, c["cell"], "validator", f"R{ch['round']}-validate", c["wt"], c["files"]),
                            agents.VALIDATE.format(header=agents.header(c["cell"], ch)), c["text"] + extra,
-                           agents.VALIDATE_SCHEMA, required=("requirements",))
+                           agents.VALIDATE_SCHEMA, required=("requirements",), context_query=o._query(ch))
     return {"validation": schema.report(val, list_keys=("requirements",), str_keys=("scope_creep", "constraint_violations"))}
 
 

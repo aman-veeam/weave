@@ -46,7 +46,7 @@ from . import agent_graph, checkpoints
 FS_TOOLS = {"ls": "list_files", "glob": "list_files", "read_file": "read_file", "grep": "search_code",
             "write_file": "write_file", "edit_file": "replace_in_file"}
 READ_ONLY = frozenset({"list_files", "read_file", "search_code", "find_symbol", "callers_of", "search_designs",
-                       "read_decisions"})
+                       "search_knowledge", "read_decisions"})
 SUBAGENT = "general-purpose"  # replaces Deep Agents' default sub-agent, which would not carry WEAVE's middleware
 SCRATCH = ("/large_tool_results/", "/conversation_history/", "/blobs/")  # Deep Agents' own files, kept in memory
 
@@ -266,6 +266,12 @@ class SearchDesignsArgs(BaseModel):
     query: str = Field(description="what to look for in the approved design documents")
 
 
+class SearchKnowledgeArgs(BaseModel):
+    query: str = Field(description="what to look for in the indexed source repositories (code and docs)")
+    repo: str = Field(default="", description="another indexed repo; empty = this cell's repo")
+    branch: str = Field(default="", description="a branch of that repo; empty = its base branch or main")
+
+
 class NoArgs(BaseModel):
     pass
 
@@ -281,7 +287,7 @@ class RunTestsArgs(BaseModel):
 
 
 TOOL_ARGS = {"find_symbol": FindSymbolArgs, "callers_of": CallersOfArgs, "search_designs": SearchDesignsArgs,
-             "read_decisions": NoArgs, "propose_decision": ProposeDecisionArgs, "run_tests": RunTestsArgs}
+             "search_knowledge": SearchKnowledgeArgs, "read_decisions": NoArgs, "propose_decision": ProposeDecisionArgs, "run_tests": RunTestsArgs}
 
 
 def tool_output(out: str) -> str:

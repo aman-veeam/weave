@@ -22,6 +22,10 @@ TOOL_DOCS = {
     "find_symbol": "find_symbol(name) - code graph: where a class/function/file is defined (node ids, file, line)",
     "callers_of": "callers_of(node_id) - code graph: functions that call this node, and tests that exercise it",
     "search_designs": "search_designs(query) - search the team's approved design documents",
+    "search_knowledge": 'search_knowledge(query, repo="", branch="") - meaning + keyword search over the indexed source '
+                        "repositories (code and docs). Default: this cell's repo on its base branch; repo can name another "
+                        "indexed repo (its main unless branch is given). Shows the base branch, not edits in this change; "
+                        "cited as repo@branch path:lines @ commit",
     "read_decisions": "read_decisions() - committed decisions for this change (interface contracts, choices)",
     "propose_decision": "propose_decision(type, scope, text) - share a decision other agents must follow. "
                         "type: interface_contract | implementation | test_strategy; scope: list of symbol/file names",
@@ -62,6 +66,16 @@ def release_leases(change_id: str, task_id: str):
             del _leases[k]
 
 
+def _audit_args(tool: str, args: dict) -> dict:
+    """Knowledge queries can quote spec text, so the permanent audit log gets their length and sha256, not the text
+    (RAG-PLAN.md 4.5). The same hash is in the matching rag.search event."""
+    if tool == "search_knowledge" and isinstance(args.get("query"), str):
+        q = args["query"]
+        args = {**{k: v for k, v in args.items() if k != "query"}, "query_chars": len(q),
+                "query_sha256": hashlib.sha256(q.encode("utf-8")).hexdigest()}
+    return _summ(args)
+
+
 def _summ(args: dict) -> dict:
     out = {}
     for k, v in args.items():
@@ -94,7 +108,7 @@ def dispatch(run: Run, tool: str, args: dict) -> str:
                 dec = policy.Decision(False, "lease.conflict", f"{p} is leased by task {holder}")
             else:
                 _leases[(ch["id"], p)] = run.task_id
-    audit.record(run.agent, "tool.call" if dec.allowed else "policy.deny", ch["id"], tool=tool, args=_summ(args),
+    audit.record(run.agent, "tool.call" if dec.allowed else "policy.deny", ch["id"], tool=tool, args=_audit_args(tool, args),
                  rule=dec.rule, reason=dec.reason, task=run.task_id, run=run.id,
                  decision_log_version=decisions.version(ch["id"]))
     if not dec.allowed:
@@ -141,6 +155,9 @@ def _execute(run: Run, tool: str, args: dict, wt) -> str:
                          hits=[{"doc": h["doc_id"], "title": h["title"], "section": h["section"], "version": h["version"],
                                 "score": h["score"]} for h in hits])
             return format_hits(hits)
+        if tool == "search_knowledge":
+            from ..rag.integration import knowledge  # heavy import, loaded on first use
+            return knowledge().tool(cell, args, f"{run.agent}:{run.id}", ch["id"])
         if tool == "read_decisions":
             return decisions.render(ch["id"])
         if tool == "propose_decision":
@@ -183,17 +200,39 @@ finish args schema:
 {report_schema}"""
 
 
-def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, required=(), tier="default") -> dict:
+def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, required=(), tier="default",
+              context_query: str = "") -> dict:
     """Run one agent task to completion. Returns the finish report (the handoff record).
+    context_query: what to retrieve from the knowledge service for this task (the Context step); "" = nothing.
 
     WEAVE_AGENT_RUNTIME picks the loop: "classic" (default) is the JSON action loop in weave/graph/agent_graph.py;
     "deep" is a Deep Agents loop with native tool calls (weave/graph/deep_agent.py, needs WEAVE_BACKEND=anthropic).
     """
+    task += _knowledge_context(run, context_query)  # before either runtime: same policy gate and audit
     if config.AGENT_RUNTIME == "deep":
         from ..graph import deep_agent  # the graph modules import this one
         return deep_agent.run(run, role_prompt, task, report_schema, required, tier)
     from ..graph import agent_graph
     return agent_graph.run(run, role_prompt, task, report_schema, required, tier)
+
+
+def _knowledge_context(run: Run, query: str) -> str:
+    """The Context step. Same policy decision as the search_knowledge tool (allowlist, autonomy, kill switch), so
+    policy.toml alone decides which agents see retrieved code."""
+    if not query:
+        return ""
+    dec = policy.check(run.agent, "search_knowledge", {}, run.change, run.cell)
+    if not dec.allowed:
+        audit.record(run.agent, "policy.deny", run.change["id"], tool="search_knowledge", step="context", rule=dec.rule,
+                     reason=dec.reason, task=run.task_id, run=run.id)
+        return ""
+    from ..rag.integration import knowledge
+    block = knowledge().context(run.cell, query, f"{run.agent}:{run.id}", run.change["id"])
+    if not block:
+        return ""
+    return ("\n\nKNOWLEDGE CONTEXT, retrieved for this task from the indexed " + run.cell["id"] + " repository ("
+            + run.cell.get("base_branch", "main") + "). It shows the base branch, not edits made in this change: read "
+            "a file before you change it. Cite passages as given.\n" + block)
 
 
 # ---- role prompts --------------------------------------------------------------------------------------------

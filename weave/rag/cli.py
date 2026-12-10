@@ -35,6 +35,79 @@ def migrate(settings: PostgresSettings) -> str:
         db.dispose()
 
 
+def fetch_models() -> str:
+    from .models import EMBEDDER, RERANKER
+    lines = []
+    for m in (EMBEDDER, RERANKER):
+        if m.is_downloaded():
+            lines.append(f"{m.model_id}: already in {m.local_dir}")
+        else:
+            lines.append(f"{m.model_id}: downloaded to {m.download()}")
+    return "\n".join(lines)
+
+
+def _publish_change(repo: str, branch: str, commit: str, files: list[str]):
+    from ..control import bus
+    bus.publish("rag.index.changed", "", "knowledge_ingestor", source="rag", repo=repo, branch=branch, sha=commit,
+                files=files[:500])
+
+
+def ingest(settings: PostgresSettings, repos: list[str] | None = None, fetch: bool = True) -> str:
+    from ..cell import cells
+    from .integration import WeaveKnowledge
+    from .service import KnowledgeService
+    from .sources import load_sources
+    svc = KnowledgeService(settings, use_reranker=False, on_change=_publish_change)
+    try:
+        # A WEAVE cell's clone owns its base branch (it holds the local merges agents build on); GitHub owns the rest.
+        owned = [c for c in cells.all_cells().values() if (c["repo"] / ".git").exists() and (not repos or c["id"] in repos)]
+        reports = svc.ingest(load_sources(), only=repos, fetch=fetch,
+                             skip={c["id"]: {c.get("base_branch", "main")} for c in owned})
+        local = WeaveKnowledge(factory=lambda: svc, enabled=True)
+        reports += [r for r in (local.sync_cell(c) for c in owned) if r]
+        skipped = sorted({(p, why) for r in reports for p, why in r.skipped.items() if p != "*"})
+        lines = [r.summary() for r in reports]
+        if skipped:
+            lines.append(f"Skipped files ({len(skipped)} distinct):")
+            lines += [f"  {p}: {why}" for p, why in skipped]
+        return "\n".join(lines) or "No repositories matched."
+    finally:
+        svc.close()
+
+
+def search(settings: PostgresSettings, query: str, repos=None, branches=None, source=None, k: int = 5,
+           rerank: bool = True, show_context: bool = False) -> str:
+    from ..control import audit
+    from .retriever import AccessContext
+    from .service import KnowledgeService
+    svc = KnowledgeService(settings, use_reranker=rerank, audit=audit.record)
+    try:
+        hits = svc.search(query, AccessContext(caller="cli", purpose="cli"), repos=repos, branches=branches, source=source, k=k)
+        if not hits:
+            return "No matching passages."
+        if show_context:
+            return svc.context(hits).text
+        out = []
+        for i, h in enumerate(hits, 1):
+            first = next((ln for ln in h.text.splitlines() if ln.strip()), "")[:100]
+            out.append(f"{i}. [{h.score:.3f}] {h.citation}\n     {first}")
+        return "\n".join(out)
+    finally:
+        svc.close()
+
+
+def evaluate_index(settings: PostgresSettings, golden: Path, rerank: bool = True) -> str:
+    from .evaluation import evaluate, load_golden
+    from .retriever import RetrievalSettings
+    from .service import KnowledgeService
+    svc = KnowledgeService(settings, retrieval=RetrievalSettings(fused_top_k=20, final_k=10), use_reranker=rerank)
+    try:
+        res = evaluate(svc.retriever, load_golden(golden), "rerank" if rerank else "no-rerank")
+        return res.summary() + ("\nNot in top 5: " + "; ".join(res.misses) if res.misses else "")
+    finally:
+        svc.close()
+
+
 def status(settings: PostgresSettings) -> str:
     db = Database(settings)
     try:
