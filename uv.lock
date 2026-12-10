@@ -209,6 +209,15 @@ wheels = [
 ]
 
 [[package]]
+name = "bracex"
+version = "3.2.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/66/6f/95a6fcb1c430007cda4122c77aace4541fba297f08e2be791ab235a4c548/bracex-3.2.4.tar.gz", hash = "sha256:c1e67eb59f81445dee15b2c588b7c81352b697cfbd6c4931a2943ea6b71eb5ea", size = 35456, upload-time = "2026-11-20T13:05:37.452Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a1/5b/7b404360cc0946686cae68ee564d859a7c57379d190c88edec18fcdc9396/bracex-3.2.4-py3-none-any.whl", hash = "sha256:82e9e738b63fca213c33211d30b0b1ca330896a1091736e78da2c1bcda93ab30", size = 14207, upload-time = "2026-11-20T13:05:35.996Z" },
+]
+
+[[package]]
 name = "certifi"
 version = "2026.10.23"
 source = { registry = "https://pypi.org/simple" }
@@ -407,6 +416,25 @@ wheels = [
 ]
 
 [[package]]
+name = "deepagents"
+version = "0.7.48"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "langchain" },
+    { name = "langchain-anthropic" },
+    { name = "langchain-core" },
+    { name = "langchain-google-genai" },
+    { name = "langgraph" },
+    { name = "langsmith" },
+    { name = "packaging" },
+    { name = "wcmatch" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e1/fa/eb386b99210dd0481c3d4033ca2cd0e52419f45c5bd566fdc9b44c78aa30/deepagents-0.7.48.tar.gz", hash = "sha256:4f0835567252a33b2492ade46421f1111875f70d7dbdde7793bb730440c8487e", size = 362373, upload-time = "2026-12-09T22:28:52.822Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/89/74/10d8fed6e93ee19558be6af820720cd4f6ae516b404bde242e021ca204a8/deepagents-0.7.48-py3-none-any.whl", hash = "sha256:d860732205c0f80eeb331f0e276248304874ae8a6f813f0aad4f75729f6e249f", size = 395704, upload-time = "2026-12-09T22:28:51.137Z" },
+]
+
+[[package]]
 name = "defusedxml"
 version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
@@ -585,6 +613,45 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/77/cd/9be253869fc42e764de7f3dedd6969af7d44ff9c3375214a3442a6f3fc08/fsspec-2026.9.0.tar.gz", hash = "sha256:0f08147951c8cb31d844c3547d631053b127863b60be04cf06e121333ee0e2fe", size = 333545, upload-time = "2026-09-18T17:50:42.825Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl", hash = "sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f", size = 221738, upload-time = "2026-09-18T17:50:41.341Z" },
+]
+
+[[package]]
+name = "google-auth"
+version = "2.63.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "pyasn1-modules" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/41/84/626b7490c8e5a102f99c0c343caeaed4315be41053e675efc6b7338d6ff2/google_auth-2.63.4.tar.gz", hash = "sha256:4433d2eeadee8c4bb5b5f5bdb3f22ee73ce6f8f27f9befd9519732c49a54cc1d", size = 439797, upload-time = "2026-12-08T21:07:32.815Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7d/7b/6583b9f46ac3b9f359445d5ce1fee773ed4ed106acb098743cf6f19561a9/google_auth-2.63.4-py3-none-any.whl", hash = "sha256:9d8b9b1601b836645c6a98d64a04bfff435025753574f83d4bce9f228a8c0a62", size = 280693, upload-time = "2026-12-08T21:07:31.424Z" },
+]
+
+[package.optional-dependencies]
+requests = [
+    { name = "requests" },
+]
+
+[[package]]
+name = "google-genai"
+version = "3.9.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "distro" },
+    { name = "google-auth", extra = ["requests"] },
+    { name = "httpx2" },
+    { name = "pydantic" },
+    { name = "requests" },
+    { name = "sniffio" },
+    { name = "tenacity" },
+    { name = "typing-extensions" },
+    { name = "websockets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5e/9c/812fd7b95ce5d8f9ce30cb1bb0e53d5fb3a9d0dca9f5a88123054a026f3c/google_genai-3.9.0.tar.gz", hash = "sha256:959cf5e51d1efd1546d689b764a59a01149ce64264bbfc08289de05035e48b44", size = 925263, upload-time = "2026-12-10T00:04:06.397Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3d/d2/93b4b34172ac771aa2dc3908f2f752fc9ca4a33828ad376964120ece275e/google_genai-3.9.0-py3-none-any.whl", hash = "sha256:d5366ff26f7849b3c3eaa65b3f2bc9ae8c0c81fee23ed4c1d1dc9e3e5cb9fae9", size = 1538904, upload-time = "2026-12-10T00:04:04.419Z" },
 ]
 
 [[package]]
@@ -897,6 +964,34 @@ wheels = [
 ]
 
 [[package]]
+name = "langchain"
+version = "1.5.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "langchain-core" },
+    { name = "langgraph" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/80/56/ef1446b1dc88115a6153110826fd83d93c2c3d80eeaba626c089308426dc/langchain-1.5.3.tar.gz", hash = "sha256:2d72f59277c82b83a679bf4f3f9929e9e20600cfd7362fd81eea3d644f134077", size = 725656, upload-time = "2026-12-09T02:15:39.981Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/08/9d/61bb12a4232422069128f3406f6c9900c597c7f77f0215a0686750e0a312/langchain-1.5.3-py3-none-any.whl", hash = "sha256:1667761cabba66ec08550bf18bf748c06a06bbe0a99dea4aeb056a784a0495ab", size = 177520, upload-time = "2026-12-09T02:15:38.255Z" },
+]
+
+[[package]]
+name = "langchain-anthropic"
+version = "1.9.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anthropic" },
+    { name = "langchain-core" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8f/3b/8a179c1b06b9cc6d044845a13a5eb13dce28c1e9421d2bb76f20ddda6d46/langchain_anthropic-1.9.0.tar.gz", hash = "sha256:61d092f5d2be2d6d82d2ce8274db70121bf07e6195a2ed37faab8a4a49b89e06", size = 760178, upload-time = "2026-12-04T21:15:04.303Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a6/c3/7c77f9e6433f7bb707cf0c6d7cda5c171fe885278e25abbef021edde5a7b/langchain_anthropic-1.9.0-py3-none-any.whl", hash = "sha256:308a9ede7adc4b0c0a33c764cfe3fd05cbcd667fb79bf96587cdf14fe7ec14c6", size = 75019, upload-time = "2026-12-04T21:15:03.109Z" },
+]
+
+[[package]]
 name = "langchain-core"
 version = "1.9.3"
 source = { registry = "https://pypi.org/simple" }
@@ -917,6 +1012,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/d3/5f/436d99f6a6b38abce39308821252a64a84266850b549b6a4ec909c211005/langchain_core-1.9.3.tar.gz", hash = "sha256:a92523cb5010380be076003aab4c08639a420197c9a4a76e120b08d4c5a5dcd6", size = 1040210, upload-time = "2026-12-09T19:29:50.715Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/80/b6/d5f77d203011283bfb97ff6fd6c5b9f986a0bb6fa753eb0f976c57e39bbb/langchain_core-1.9.3-py3-none-any.whl", hash = "sha256:50793cb59df4c466f0542c0be211f6461f0d49c033f35530003b89145ac3663a", size = 597253, upload-time = "2026-12-09T19:29:48.97Z" },
+]
+
+[[package]]
+name = "langchain-google-genai"
+version = "4.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "filetype" },
+    { name = "google-genai" },
+    { name = "langchain-core" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/66/bc/2cd365e649a52d4d515f59b87ba457c770e7a1cd0b3b3474936d2623045b/langchain_google_genai-4.6.0.tar.gz", hash = "sha256:dafaa7bef5bdf0f2ae2467c9f4c5338b6afabf67c2c6381145580bc5c66f840b", size = 551344, upload-time = "2026-12-08T14:46:07.618Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/ae/4afe4f896c117619b750184c15d4cb173498817784943e9925ed3b7ecb0e/langchain_google_genai-4.6.0-py3-none-any.whl", hash = "sha256:f675cbdb5c82151a97e52126bdcd52ef133ad777993cf3f7327b68d997d698b1", size = 185735, upload-time = "2026-12-08T14:46:06.616Z" },
 ]
 
 [[package]]
@@ -1749,6 +1859,27 @@ wheels = [
 ]
 
 [[package]]
+name = "pyasn1"
+version = "0.6.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/88/7e/3c0da41061a2021cac7cd524fd57092adbe5b515e8bf9005702e366802e2/pyasn1-0.6.5.tar.gz", hash = "sha256:6b11616a6bcf3a40e635f082bb232fa57b5e0dd7f517bd7ddd69ec3794508a47", size = 155152, upload-time = "2026-10-27T06:32:49.125Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/19/1f/3eefd5c84c35cae44549ce1c7f7e58f7945b34f5a6bce07a135438522073/pyasn1-0.6.5-py3-none-any.whl", hash = "sha256:4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587", size = 84807, upload-time = "2026-10-27T06:32:48.045Z" },
+]
+
+[[package]]
+name = "pyasn1-modules"
+version = "0.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyasn1" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e9/e6/78ebbb10a8c8e4b61a59249394a4a594c1a7af95593dc933a349c8d00964/pyasn1_modules-0.4.2.tar.gz", hash = "sha256:677091de870a80aae844b1ca6134f54652fa2c8c5a52aa396440ac3106e941e6", size = 307892, upload-time = "2025-03-28T02:41:22.17Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/8d/d529b5d697919ba8c11ad626e835d4039be708a35b0d22de83a269a6682c/pyasn1_modules-0.4.2-py3-none-any.whl", hash = "sha256:29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a", size = 181259, upload-time = "2025-03-28T02:41:19.028Z" },
+]
+
+[[package]]
 name = "pycparser"
 version = "3.12"
 source = { registry = "https://pypi.org/simple" }
@@ -2355,11 +2486,24 @@ wheels = [
 ]
 
 [[package]]
+name = "wcmatch"
+version = "13.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "bracex" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5c/95/a3da8f664ecc0700479de06a9e32178e53bd2c1166e77bf7d19fd43c4c89/wcmatch-13.0.tar.gz", hash = "sha256:ca57423a80aed39b7fb7f8b5def379df1eeab7b7a9c413e34f5a45c8a119e70c", size = 189360, upload-time = "2026-12-01T15:24:00.979Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/71/05/d987383e0da4b35e9c17010d616ef8fd978c462874cbed0c6795e198b6a6/wcmatch-13.0-py3-none-any.whl", hash = "sha256:361b2da2edc9bc70dc0ca2ac4b7c5b7d2739f922b6e340e711a53dfdd3f89822", size = 57413, upload-time = "2026-12-01T15:23:59.885Z" },
+]
+
+[[package]]
 name = "weave"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "deepagents" },
     { name = "defusedxml" },
     { name = "fastapi" },
     { name = "fastembed" },
@@ -2371,6 +2515,7 @@ dependencies = [
     { name = "llama-index-vector-stores-postgres" },
     { name = "mcp" },
     { name = "pdfminer-six" },
+    { name = "pydantic" },
     { name = "pytest" },
     { name = "python-multipart" },
     { name = "uvicorn" },
@@ -2379,6 +2524,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=1" },
+    { name = "deepagents", specifier = ">=0.7.48" },
     { name = "defusedxml", specifier = ">=0.7" },
     { name = "fastapi", specifier = ">=0.110" },
     { name = "fastembed", specifier = ">=0.4" },
@@ -2390,6 +2536,7 @@ requires-dist = [
     { name = "llama-index-vector-stores-postgres", specifier = ">=0.10.0" },
     { name = "mcp", specifier = ">=2" },
     { name = "pdfminer-six", specifier = ">=20260107" },
+    { name = "pydantic", specifier = ">=2" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "uvicorn", specifier = ">=0.29" },

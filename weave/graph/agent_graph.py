@@ -54,19 +54,25 @@ def _run(s: AgentState) -> agents.Run:
 
 # ---- nodes -------------------------------------------------------------------------------------------------------
 
-def prepare(s: AgentState) -> dict:
-    run = _run(s)
+def record_spawn(run: agents.Run, tier: str, runtime: str = "classic") -> int:
+    """The runs row and the agent.spawn audit entry for a new agent task. Returns its autonomy level."""
     ch = run.change
     level = policy.effective_level(run.agent, ch, run.cell)
-    system = agents._system(s["role_prompt"], run.agent, s["report_schema"], level)
     subs = sorted(set(run.files))
-    model = config.MODEL_TIERS[s["tier"]]
+    model = config.MODEL_TIERS[tier]
     db.run("INSERT INTO runs(id,change_id,cell,agent,task,tier,model,level,status,started,subscriptions) "
            "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-           (run.id, ch["id"], run.cell["id"], run.agent, run.task_id, s["tier"], model, level, "running", time.time(),
+           (run.id, ch["id"], run.cell["id"], run.agent, run.task_id, tier, model, level, "running", time.time(),
             json.dumps(subs)))
-    audit.record("orchestrator", "agent.spawn", ch["id"], agent=run.agent, task=run.task_id, level=level, tier=s["tier"],
-                 run=run.id, model=model, subscriptions=subs)
+    audit.record("orchestrator", "agent.spawn", ch["id"], agent=run.agent, task=run.task_id, level=level, tier=tier,
+                 run=run.id, model=model, subscriptions=subs, runtime=runtime)
+    return level
+
+
+def prepare(s: AgentState) -> dict:
+    run = _run(s)
+    level = record_spawn(run, s["tier"])
+    system = agents._system(s["role_prompt"], run.agent, s["report_schema"], level)
     return {"system": system, "messages": [{"role": "user", "content": s["task"]}], "step": 0, "reply": None,
             "report": None}
 

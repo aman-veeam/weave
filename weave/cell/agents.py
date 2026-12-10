@@ -10,10 +10,10 @@ import threading
 import uuid
 from pathlib import Path
 
-from .. import db
+from .. import config, db
 from ..control import audit, policy
 from ..knowledge import codegraph
-from . import broadcast, decisions, workspace
+from . import broadcast, decisions, reports, workspace
 
 TOOL_DOCS = {
     "list_files": 'list_files(path="") - files in the repository, optionally under a folder',
@@ -185,8 +185,14 @@ finish args schema:
 
 def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, required=(), tier="default") -> dict:
     """Run one agent task to completion. Returns the finish report (the handoff record).
-    The loop is a LangGraph graph (weave/graph/agent_graph.py), checkpointed so a crashed run resumes."""
-    from ..graph import agent_graph  # the graph module imports this one
+
+    WEAVE_AGENT_RUNTIME picks the loop: "classic" (default) is the JSON action loop in weave/graph/agent_graph.py;
+    "deep" is a Deep Agents loop with native tool calls (weave/graph/deep_agent.py, needs WEAVE_BACKEND=anthropic).
+    """
+    if config.AGENT_RUNTIME == "deep":
+        from ..graph import deep_agent  # the graph modules import this one
+        return deep_agent.run(run, role_prompt, task, report_schema, required, tier)
+    from ..graph import agent_graph
     return agent_graph.run(run, role_prompt, task, report_schema, required, tier)
 
 
@@ -268,3 +274,9 @@ will both code against, so they can work in parallel.
 PLAN_SCHEMA = """{"tasks": [{"id": "T1", "agent": "development|test", "title": str, "requirements": ["R1"],
  "files": [str], "depends_on": []}], "contracts": [{"name": str, "signature": str, "semantics": str}],
  "design_notes": str, "risks": [str]}"""
+
+
+# Typed report models for each schema above (weave/cell/reports.py); the deep runtime enforces them.
+REPORTS = {DEV_SCHEMA: reports.DevelopmentReport, TEST_SCHEMA: reports.TestReport, REVIEW_SCHEMA: reports.ReviewReport,
+           VALIDATE_SCHEMA: reports.ValidationReport, SECURITY_SCHEMA: reports.SecurityReport,
+           PLAN_SCHEMA: reports.PlanReport}
