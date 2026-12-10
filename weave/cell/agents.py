@@ -24,6 +24,10 @@ TOOL_DOCS = {
     "find_symbol": "find_symbol(name) - code graph: where a class/function/file is defined (node ids, file, line)",
     "callers_of": "callers_of(node_id) - code graph: functions that call this node, and tests that exercise it",
     "search_designs": "search_designs(query) - search the team's approved design documents",
+    "search_knowledge": 'search_knowledge(query, repo="", branch="") - meaning + keyword search over the indexed source '
+                        "repositories (code and docs). Default: this cell's repo on its base branch; repo can name another "
+                        "indexed repo (its main unless branch is given). Shows the base branch, not edits in this change; "
+                        "cited as repo@branch path:lines @ commit",
     "read_decisions": "read_decisions() - committed decisions for this change (interface contracts, choices)",
     "propose_decision": "propose_decision(type, scope, text) - share a decision other agents must follow. "
                         "type: interface_contract | implementation | test_strategy; scope: list of symbol/file names",
@@ -130,6 +134,9 @@ def _execute(run: Run, tool: str, args: dict, wt) -> str:
             hits = index.search(str(args.get("query", "")), 4)
             return "\n\n".join(f"[{h['title']} > {h['section']}] v{h['version']}\n{h['text']}" for h in hits) or \
                 "(the design docs do not cover this)"
+        if tool == "search_knowledge":
+            from ..rag.integration import knowledge  # heavy import, loaded on first use
+            return knowledge().tool(cell, args, f"{run.agent}:{run.id}", ch["id"])
         if tool == "read_decisions":
             return decisions.render(ch["id"])
         if tool == "propose_decision":
@@ -172,8 +179,10 @@ finish args schema:
 {report_schema}"""
 
 
-def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, required=(), tier="default") -> dict:
-    """Run one agent task to completion. Returns the finish report (the handoff record)."""
+def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, required=(), tier="default",
+              context_query: str = "") -> dict:
+    """Run one agent task to completion. Returns the finish report (the handoff record).
+    context_query: what to retrieve from the knowledge service for this task (the Context step); "" = nothing."""
     ch = run.change
     level = policy.effective_level(run.agent, ch, run.cell)
     system = _system(role_prompt, run.agent, report_schema, level)
@@ -183,7 +192,7 @@ def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, require
                                               config.MODEL_TIERS[tier], level, "running", time.time(), json.dumps(subs)))
     audit.record("orchestrator", "agent.spawn", ch["id"], agent=run.agent, task=run.task_id, level=level, tier=tier,
                  run=run.id, model=config.MODEL_TIERS[tier], subscriptions=subs)
-    messages = [{"role": "user", "content": task}]
+    messages = [{"role": "user", "content": task + _knowledge_context(run, context_query)}]
     status = "failed"
     try:
         for step in range(config.AGENT_MAX_STEPS):
@@ -230,6 +239,18 @@ def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, require
     finally:
         db.run("UPDATE runs SET status=?, ended=? WHERE id=?", (status, time.time(), run.id))
         release_leases(ch["id"], run.task_id)
+
+
+def _knowledge_context(run: Run, query: str) -> str:
+    if not query:
+        return ""
+    from ..rag.integration import knowledge
+    block = knowledge().context(run.cell, query, f"{run.agent}:{run.id}", run.change["id"])
+    if not block:
+        return ""
+    return ("\n\nKNOWLEDGE CONTEXT, retrieved for this task from the indexed " + run.cell["id"] + " repository ("
+            + run.cell.get("base_branch", "main") + "). It shows the base branch, not edits made in this change: read "
+            "a file before you change it. Cite passages as given.\n" + block)
 
 
 # ---- role prompts --------------------------------------------------------------------------------------------

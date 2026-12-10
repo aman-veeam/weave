@@ -4,6 +4,7 @@ import tempfile
 # Must happen before any weave import: config reads WEAVE_HOME once.
 os.environ["WEAVE_HOME"] = tempfile.mkdtemp(prefix="weave-test-")
 os.environ["WEAVE_KEYS"] = tempfile.mkdtemp(prefix="weave-test-keys-")
+os.environ["WEAVE_RAG"] = "0"  # no real models in WEAVE tests; tests/rag inject their own WeaveKnowledge
 
 import pytest  # noqa: E402
 

@@ -2,7 +2,7 @@ import argparse
 import os
 import sys
 
-if sys.argv[1:2] == ["fetch-models"]:
+if sys.argv[1:2] in (["fetch-models"], ["rag-fetch-models"]):
     os.environ["WEAVE_ALLOW_DOWNLOAD"] = "1"  # the one command allowed to use the network
 
 from . import config
@@ -28,12 +28,38 @@ def main():
     sub.add_parser("rag-secret", help="create the knowledge-database password file (never overwrites)")
     sub.add_parser("rag-migrate", help="apply pending knowledge-database migrations")
     sub.add_parser("rag-status", help="show knowledge-database health, migrations and indexed repos")
+    sub.add_parser("rag-fetch-models", help="download the pinned embedding and re-ranking models once")
+    ri = sub.add_parser("rag-ingest", help="index every wanted branch of the repos in rag_sources.toml")
+    ri.add_argument("--repo", action="append", help="only this repo (repeatable)")
+    ri.add_argument("--no-fetch", action="store_true", help="use the local clones as they are")
+    rs = sub.add_parser("rag-search", help="search the knowledge index")
+    rs.add_argument("query")
+    rs.add_argument("--repo", action="append")
+    rs.add_argument("--branch", action="append")
+    rs.add_argument("--source", choices=["code", "doc"])
+    rs.add_argument("-k", type=int, default=5)
+    rs.add_argument("--no-rerank", action="store_true")
+    rs.add_argument("--context", action="store_true", help="print the packed, cited context block")
+    re_ = sub.add_parser("rag-eval", help="measure retrieval quality on a golden question set")
+    re_.add_argument("--golden", default="tests/rag/golden_rw.toml")
+    re_.add_argument("--no-rerank", action="store_true")
     a = ap.parse_args()
 
-    if a.cmd in ("rag-secret", "rag-migrate", "rag-status"):
+    if a.cmd.startswith("rag-"):
         from .rag import cli
         from .rag.settings import PostgresSettings
-        print(getattr(cli, a.cmd.removeprefix("rag-"))(PostgresSettings.from_env()))
+        pg = PostgresSettings.from_env()
+        if a.cmd == "rag-fetch-models":
+            print(cli.fetch_models())
+        elif a.cmd == "rag-ingest":
+            print(cli.ingest(pg, a.repo, fetch=not a.no_fetch))
+        elif a.cmd == "rag-eval":
+            from pathlib import Path
+            print(cli.evaluate_index(pg, Path(a.golden), rerank=not a.no_rerank))
+        elif a.cmd == "rag-search":
+            print(cli.search(pg, a.query, a.repo, a.branch, a.source, a.k, rerank=not a.no_rerank, show_context=a.context))
+        else:
+            print(getattr(cli, a.cmd.removeprefix("rag-"))(pg))
         return
 
     if a.cmd == "web":

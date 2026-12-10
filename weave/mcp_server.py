@@ -70,5 +70,36 @@ def find_code(name: str, cell: str = "k8s-linux") -> str:
     return "\n".join(out)
 
 
+_knowledge = None  # KnowledgeService, created on first use (loading the models takes a while)
+
+
+def _knowledge_service():
+    global _knowledge
+    if _knowledge is None:
+        from .control import audit
+        from .rag.service import KnowledgeService
+        from .rag.settings import PostgresSettings
+        _knowledge = KnowledgeService(PostgresSettings.from_env(), audit=audit.record)
+    return _knowledge
+
+
+@mcp.tool()
+def search_knowledge(query: str, repo: str | None = None, branch: str | None = None, source: str | None = None,
+                     k: int = 5) -> str:
+    """Search the indexed source repositories (code and docs, every indexed branch). Returns cited passages:
+    repo@branch path:lines @ commit (symbol). repo / branch narrow the search; source is "code" or "doc".
+    Answer only from passages that state the answer; if none does, say the indexed code does not cover it."""
+    from .rag.retriever import AccessContext
+    svc = _knowledge_service()
+    try:
+        hits = svc.search(query, AccessContext(caller="mcp"), repos=[repo] if repo else None,
+                          branches=[branch] if branch else None, source=source, k=max(1, min(k, 10)))
+    except ValueError as e:
+        return f"Invalid search: {e}"
+    if not hits:
+        return "No matching passages in the indexed repositories. Do not guess."
+    return svc.context(hits).text
+
+
 def serve():
     mcp.run()
