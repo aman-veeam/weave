@@ -9,7 +9,7 @@ from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
 
 from weave import db
 from weave.cell import agents
-from weave.control import audit, gateway
+from weave.control import audit, gateway, policy
 from weave.rag.integration import NO_MATCH, UNAVAILABLE, WeaveKnowledge, set_knowledge
 from weave.rag.service import KnowledgeService
 from weave.rag.settings import VectorTableSettings
@@ -116,6 +116,14 @@ def test_tool_is_denied_to_the_test_agent(kn, cell):
     out = agents.dispatch(run_for(cell, "test", cid), "search_knowledge", {"query": "issuer"})
     assert out.startswith("DENIED by policy rule tool.allowlist")
     assert [e["kind"] for e in audit.events(cid)] == ["policy.deny"]  # denied before any search ran
+
+
+@pytest.mark.parametrize("agent,offered", [("planner", True), ("development", True), ("test", False)])
+def test_deep_agent_runtime_offers_the_tool_only_where_policy_allows(cell, agent, offered):
+    from weave.graph import deep_agent
+    allowed = set(policy.rules()["agents"][agent]["tools"])
+    names = {t.name for t in deep_agent.weave_tools(run_for(cell, agent, change_id()), allowed)}
+    assert ("search_knowledge" in names) is offered
 
 
 def events_by_kind(cid):

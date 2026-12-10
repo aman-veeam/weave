@@ -30,7 +30,7 @@ PROTOCOLS = [
 ]
 AGENT_KIND = {"spec_analyst": "quarantined LLM extractor + deterministic grounding",
               "planner": "LLM agent (read-only tools)", "development": "LLM agent (writes src scope)",
-              "test": "LLM agent (writes tests scope)", "review": "LLM agent (comment only)",
+              "test": "LLM agent (writes tests scope)", "review": "LLM agent (comment only)", "security": "LLM agent (comment and block)",
               "validator": "deterministic matrix + LLM semantic check", "broadcast": "rules + small-model judge"}
 STATUS_CLS = {"running": "warn", "finished": "ok", "failed": "bad", "killed": "bad"}
 
@@ -71,7 +71,7 @@ def live(topic: str = ""):
                                             "SUM(status='running') live FROM runs GROUP BY agent")}
     calls = {r["agent"]: r for r in db.rows("SELECT agent, COUNT(*) n, SUM(cost) cost, GROUP_CONCAT(DISTINCT model) models "
                                             "FROM traces GROUP BY agent")}
-    for a in ["spec_analyst", "planner", "development", "test", "review", "validator", "broadcast"]:
+    for a in ["spec_analyst", "planner", "development", "test", "review", "validator", "security", "broadcast"]:
         s, c = stats.get(a, {}), calls.get(a, {})
         tier = "small" if a == "broadcast" else "default"
         roster.append(f'<tr><td>{_badge(a, "warn" if s.get("live") else "")}</td><td class="small">{e(AGENT_KIND[a])}</td>'

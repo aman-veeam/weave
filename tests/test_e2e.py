@@ -58,6 +58,8 @@ def act(*actions):
 class FakeModel:
     def __init__(self):
         self.reviews = 0
+        self.audits = 0
+        self.saw_security_feedback = False
         self.calls = []
 
     def __call__(self, model, system, messages):
@@ -66,6 +68,8 @@ class FakeModel:
         if "quarantined extractor" in system:
             return json.dumps(CIS), 1000, 500, 0.01
         if "Role: Planner" in system:
+            if turn == 0:  # RAG: look in the design docs first
+                return act(("search_designs", {"query": "single PVC restore design"})), 400, 100, 0.01
             return act(("finish", {"tasks": [
                 {"id": "T1", "agent": "development", "title": "Add restore_one", "requirements": ["R1", "R2"],
                  "files": ["src/restore/k8s/pvc.py"], "depends_on": []},
@@ -75,6 +79,8 @@ class FakeModel:
                                "semantics": "returns restored|unchanged; RestoreError if PVC not in snapshot"}],
                 "design_notes": "Reuse catalog.find", "risks": []})), 800, 300, 0.01
         if "Role: Development agent" in system:
+            if "SECURITY AUDIT FINDINGS" in messages[0]["content"] and "S1 [high] CWE-22" in messages[0]["content"]:
+                self.saw_security_feedback = True
             if turn == 0:
                 return act(("read_file", {"path": "src/restore/k8s/pvc.py"}),
                            ("write_file", {"path": "tests/sneaky.py", "content": "x = 1\n"}),  # must be denied
@@ -102,6 +108,15 @@ class FakeModel:
                     {"id": "F1", "severity": "major", "file": "src/restore/k8s/pvc.py", "line": 22,
                      "comment": "say it is incremental", "suggestion": "mention incremental"}]})), 900, 200, 0.01
             return act(("finish", {"verdict": "approve", "summary": "fine", "findings": []})), 900, 100, 0.01
+        if "Role: Security Audit agent" in system:
+            self.audits += 1
+            if self.audits == 1:  # first round: a high finding blocks too, and must reach Development
+                return act(("finish", {"verdict": "block", "summary": "path from input", "findings": [
+                    {"id": "S1", "severity": "high", "cwe": "CWE-22", "file": "src/restore/k8s/pvc.py", "line": 30,
+                     "comment": "pvc_name reaches a path unchecked", "suggestion": "validate pvc_name"}]})), 900, 200, 0.01
+            return act(("finish", {"verdict": "pass", "summary": "ok", "findings": [
+                {"id": "S1", "severity": "low", "cwe": "", "file": "src/restore/k8s/pvc.py", "line": 30,
+                 "comment": "log the pvc name escaped", "suggestion": ""}]})), 900, 100, 0.01
         if "Role: Requirements Validator" in system:
             return act(("finish", {"summary": "all met", "requirements": [
                 {"id": "R1", "verdict": "met", "evidence": ["tests/test_single_restore.py:4"]},
@@ -138,6 +153,12 @@ def test_full_change_through_all_gates(cell, monkeypatch):
     ch = wait(cid)
     assert ch["status"] == "await_g3", ch["note"]
     assert ch["round"] == 1 and fake.reviews == 2  # one review loop happened
+    assert fake.audits == 2 and fake.saw_security_feedback  # Security Audit ran each round; its high finding came back
+    done = sorted((e["data"] for e in audit.events(cid) if e["kind"] == "review.done"), key=lambda d: d["round"])
+    assert [d["security_blocking"] for d in done] == [1, 0]
+    assert orchestrator.latest(cid, "security", 1)["verdict"] == "pass"
+    rag = [e for e in audit.events(cid) if e["kind"] == "rag.retrieve"]
+    assert rag and all(e["data"]["hits"] == [] for e in rag)  # no design docs in this cell: retrieval runs, finds nothing
 
     denied = [e for e in audit.events(cid) if e["kind"] == "policy.deny"]
     assert any(e["data"]["rule"] == "scope.write" and e["data"]["args"]["path"] == "tests/sneaky.py" for e in denied)
@@ -155,7 +176,7 @@ def test_full_change_through_all_gates(cell, monkeypatch):
     assert ch["spent"] > 0 and audit.verify()[0]
 
     runs = db.rows("SELECT agent, status, model, tokens FROM runs WHERE change_id=?", (cid,))
-    assert {r["agent"] for r in runs} == {"planner", "development", "test", "review", "validator"}
+    assert {r["agent"] for r in runs} == {"planner", "development", "test", "review", "validator", "security"}
     assert all(r["status"] == "finished" and r["model"] and r["tokens"] > 0 for r in runs)
     topics = {e["topic"] for e in bus.read(0, change_id=cid, limit=1000)}
     assert {"agent.spawn", "tool.call", "policy.deny", "model.call", "decision.committed", "gate.G3"} <= topics
@@ -201,3 +222,71 @@ def test_decision_conflicts_go_through_the_small_model_judge(cell, monkeypatch):
     ok, msg = decisions.propose("c-j", "implementation", ["retry"], "review", "use a lock instead")
     assert not ok and "REJECTED" in msg
     assert db.one("SELECT model FROM traces WHERE change_id='c-j' AND agent='broadcast'")["model"] == config.MODEL_TIERS["small"]
+
+
+def test_escalation_can_be_approved_and_merged(cell, monkeypatch):
+    """At the round limit the change escalates. A human can approve it anyway: a reason is required, the branch is
+    merged, and what was overridden is recorded with the decision."""
+    import uuid
+    from pathlib import Path
+    from weave.graph import change_graph
+    tag = uuid.uuid4().hex[:6]
+    src, test = f"src/restore/esc_{tag}.py", f"tests/test_esc_{tag}.py"
+
+    def model(m, system, messages):
+        turn = sum(1 for x in messages if x["role"] == "assistant")
+        if "quarantined extractor" in system:
+            return json.dumps(CIS), 10, 10, 0.0
+        if "Role: Planner" in system:
+            return act(("finish", {"tasks": [
+                {"id": "T1", "agent": "development", "title": "note", "requirements": ["R1", "R2"], "files": [src], "depends_on": []},
+                {"id": "T2", "agent": "test", "title": "probe", "requirements": ["R1", "R2"], "files": [test], "depends_on": []}],
+                "contracts": [], "design_notes": "", "risks": []})), 10, 10, 0.0
+        if "Role: Development agent" in system:
+            if turn == 0:
+                return act(("write_file", {"path": src, "content": "VALUE = 1\n"})), 10, 10, 0.0
+            return act(("finish", {"summary": "note", "requirements": {"R1": src, "R2": src}, "files": [src]})), 10, 10, 0.0
+        if "Role: Test agent" in system:
+            if turn == 0:
+                return act(("write_file", {"path": test, "content": "def test_r1_r2_probe():\n    assert True\n"})), 10, 10, 0.0
+            return act(("finish", {"summary": "probe", "tests": [{"name": "test_r1_r2_probe", "requirement": "R1"}]})), 10, 10, 0.0
+        if "Role: Code Review agent" in system:  # never satisfied: forces the round limit
+            return act(("finish", {"verdict": "request_changes", "summary": "no", "findings": [
+                {"id": "F1", "severity": "major", "file": src, "line": 1, "comment": "name it better", "suggestion": ""}]})), 10, 10, 0.0
+        if "Role: Security Audit agent" in system:
+            return act(("finish", {"verdict": "pass", "summary": "ok", "findings": []})), 10, 10, 0.0
+        if "Role: Requirements Validator" in system:
+            return act(("finish", {"summary": "met", "requirements": [{"id": "R1", "verdict": "met", "evidence": [test]},
+                                                                       {"id": "R2", "verdict": "met", "evidence": [test]}]})), 10, 10, 0.0
+        raise AssertionError("unexpected prompt: " + system[:200])
+
+    monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, model)
+    monkeypatch.setattr(config, "MAX_REVIEW_ROUNDS", 1)
+    cid = orchestrator.submit("spec.txt", b"Restore one PVC by name.", cell_id="k8s-linux")
+    assert wait(cid)["status"] == "await_g1"
+    orchestrator.approve_g1(cid)
+    assert wait(cid)["status"] == "await_g2"
+    orchestrator.approve_g2(cid)
+    ch = wait(cid)
+    assert ch["status"] == "escalated", ch["note"]
+    open_items = orchestrator.unresolved(ch)
+    assert any("Code Review F1 [major]" in x for x in open_items)
+
+    try:
+        orchestrator.approve_escalation(cid, "  ")
+        raise AssertionError("an escalation approval without a reason must be refused")
+    except orchestrator.GateError as ex:
+        assert "Say why" in str(ex)
+    orchestrator.approve_escalation(cid, "naming nit, accepted")
+    ch = orchestrator.get(cid)
+    assert ch["status"] == "merged", ch["note"]
+    assert (Path(cell["repo"]) / src).read_text() == "VALUE = 1\n"
+    assert "Approved-by:" in workspace.git(cell["repo"], "log", "-1", "--format=%B") and \
+        "(ESCALATION)" in workspace.git(cell["repo"], "log", "-1", "--format=%B")
+    gate = [e for e in audit.events(cid) if e["kind"] == "gate.ESCALATION"][0]["data"]
+    assert gate["verdict"] == "approved" and gate["comment"] == "naming nit, accepted"
+    assert any("Code Review F1" in x for x in gate["evidence"]["overridden"])
+    assert not change_graph.waiting(cid)  # the thread paused at the escalation was closed
+    from weave import flow_pages
+    s = flow_pages.state(ch)
+    assert s["nodes"]["end"] == "done" and s["nodes"]["gate_g3"] == "skip"

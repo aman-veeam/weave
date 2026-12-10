@@ -5,17 +5,15 @@ Protocol (same for every model backend): the model replies with one JSON object
 and ends its task with the action {"tool": "finish", "args": {...report...}}.
 """
 import hashlib
-import json
 import re
 import threading
-import time
 import uuid
 from pathlib import Path
 
 from .. import config, db
-from ..control import audit, gateway, policy
+from ..control import audit, policy
 from ..knowledge import codegraph
-from . import broadcast, decisions, workspace
+from . import broadcast, decisions, reports, workspace
 
 TOOL_DOCS = {
     "list_files": 'list_files(path="") - files in the repository, optionally under a folder',
@@ -123,6 +121,15 @@ def dispatch(run: Run, tool: str, args: dict) -> str:
     return out
 
 
+RAG_TOP_K = 4  # design-doc sections an agent gets back per search_designs call
+
+
+def format_hits(hits: list[dict]) -> str:
+    """What search_designs puts into the agent's context: the augmentation step of RAG."""
+    return "\n\n".join(f"[{h['title']} > {h['section']}] v{h['version']}\n{h['text']}" for h in hits) or \
+        "(the design docs do not cover this)"
+
+
 def _execute(run: Run, tool: str, args: dict, wt) -> str:
     ch, cell = run.change, run.cell
     try:
@@ -141,9 +148,13 @@ def _execute(run: Run, tool: str, args: dict, wt) -> str:
                     "\ntests:\n" + _graph_rows(codegraph.related(g, nid, "tested_by", "out")))
         if tool == "search_designs":
             from ..knowledge import index
-            hits = index.search(str(args.get("query", "")), 4)
-            return "\n\n".join(f"[{h['title']} > {h['section']}] v{h['version']}\n{h['text']}" for h in hits) or \
-                "(the design docs do not cover this)"
+            q, trace = str(args.get("query", "")), {}
+            hits = index.search(q, RAG_TOP_K, trace=trace)
+            audit.record(run.agent, "rag.retrieve", ch["id"], query=q[:300], task=run.task_id, run=run.id,
+                         chunks=trace.get("chunks", 0), fused=trace.get("fused", 0), kept=trace.get("kept", 0),
+                         hits=[{"doc": h["doc_id"], "title": h["title"], "section": h["section"], "version": h["version"],
+                                "score": h["score"]} for h in hits])
+            return format_hits(hits)
         if tool == "search_knowledge":
             from ..rag.integration import knowledge  # heavy import, loaded on first use
             return knowledge().tool(cell, args, f"{run.agent}:{run.id}", ch["id"])
@@ -192,63 +203,17 @@ finish args schema:
 def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, required=(), tier="default",
               context_query: str = "") -> dict:
     """Run one agent task to completion. Returns the finish report (the handoff record).
-    context_query: what to retrieve from the knowledge service for this task (the Context step); "" = nothing."""
-    ch = run.change
-    level = policy.effective_level(run.agent, ch, run.cell)
-    system = _system(role_prompt, run.agent, report_schema, level)
-    subs = sorted(set(run.files))
-    db.run("INSERT INTO runs(id,change_id,cell,agent,task,tier,model,level,status,started,subscriptions) "
-           "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (run.id, ch["id"], run.cell["id"], run.agent, run.task_id, tier,
-                                              config.MODEL_TIERS[tier], level, "running", time.time(), json.dumps(subs)))
-    audit.record("orchestrator", "agent.spawn", ch["id"], agent=run.agent, task=run.task_id, level=level, tier=tier,
-                 run=run.id, model=config.MODEL_TIERS[tier], subscriptions=subs)
-    messages = [{"role": "user", "content": task + _knowledge_context(run, context_query)}]
-    status = "failed"
-    try:
-        for step in range(config.AGENT_MAX_STEPS):
-            notices = broadcast.drain(run.id)
-            if notices:  # context refresh from the Broadcast agent, delivered before the next model call
-                messages[-1]["content"] += "\n\nCONTEXT REFRESH from the Broadcast agent:\n" + wrap(
-                    "the Broadcast agent (decisions and code-graph changes made by other agents)",
-                    "\n".join(f"- {n}" for n in notices))
-            obj = gateway.call_json(ch["id"], run.agent, system, messages, tier, required=("actions",), run_id=run.id)
-            broadcast.ack(run.id, ch["id"])
-            actions = obj.get("actions") if isinstance(obj.get("actions"), list) else []
-            results = []
-            for a in actions[:6]:
-                if not isinstance(a, dict):
-                    continue
-                tool, args = str(a.get("tool", "")), a.get("args") if isinstance(a.get("args"), dict) else {}
-                if tool == "finish":
-                    missing = [k for k in required if k not in args]
-                    if not missing:
-                        audit.record(run.agent, "agent.finish", ch["id"], task=run.task_id, steps=step + 1, run=run.id)
-                        status = "finished"
-                        db.run("UPDATE runs SET report=? WHERE id=?", (db.dumps(args)[:50000], run.id))
-                        return args
-                    results.append(f"### finish rejected: report is missing {', '.join(missing)}")
-                    break
-                out = dispatch(run, tool, args)
-                results.append(f"### {tool} {json.dumps(_summ(args), ensure_ascii=False)[:300]}\n"
-                               f"{neutralize(out[:config.TOOL_OUTPUT_CHARS])}")
-            if not results:
-                results.append("### no valid actions in your reply; use the JSON format from the system prompt")
-            last = str(obj.get("thought", ""))[:200] + " | " + ", ".join(str(a.get("tool")) for a in actions[:6] if isinstance(a, dict))
-            db.run("UPDATE runs SET steps=?, last_action=? WHERE id=?", (step + 1, last[:400], run.id))
-            messages.append({"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:20000]})
-            messages.append({"role": "user", "content": ENVELOPE.format(body="\n\n".join(results))})
-            for m in messages[1:-6]:  # keep the context bounded: only the last 3 turns keep full content
-                if len(m["content"]) > 1500 and not m.get("trimmed"):
-                    m["content"] = (ENVELOPE.format(body=m["content"][:1200] + "\n... (older tool output trimmed)")
-                                    if m["role"] == "user" else m["content"][:1200] + " ... (older reply trimmed)")
-                    m["trimmed"] = True
-        raise gateway.GatewayError(f"{run.agent} did not finish within {config.AGENT_MAX_STEPS} steps")
-    except gateway.Killed:
-        status = "killed"
-        raise
-    finally:
-        db.run("UPDATE runs SET status=?, ended=? WHERE id=?", (status, time.time(), run.id))
-        release_leases(ch["id"], run.task_id)
+    context_query: what to retrieve from the knowledge service for this task (the Context step); "" = nothing.
+
+    WEAVE_AGENT_RUNTIME picks the loop: "classic" (default) is the JSON action loop in weave/graph/agent_graph.py;
+    "deep" is a Deep Agents loop with native tool calls (weave/graph/deep_agent.py, needs WEAVE_BACKEND=anthropic).
+    """
+    task += _knowledge_context(run, context_query)  # before either runtime: same policy gate and audit
+    if config.AGENT_RUNTIME == "deep":
+        from ..graph import deep_agent  # the graph modules import this one
+        return deep_agent.run(run, role_prompt, task, report_schema, required, tier)
+    from ..graph import agent_graph
+    return agent_graph.run(run, role_prompt, task, report_schema, required, tier)
 
 
 def _knowledge_context(run: Run, query: str) -> str:
@@ -324,6 +289,19 @@ constraint (for example a public API signature change when the CIS forbids it)."
 VALIDATE_SCHEMA = """{"summary": str, "requirements": [{"id": "R1", "verdict": "met|partial|not_met|unverifiable",
  "evidence": [str], "note": str}], "scope_creep": [str], "constraint_violations": [str]}"""
 
+SECURITY = """{header}
+Role: Security Audit agent (independent; comment and block). Audit the diff for security defects only.
+Check: injection (SQL, shell, template, path), authentication and authorization gaps, secrets or credentials in
+code or logs, unsafe deserialization, path traversal, SSRF, weak or misused cryptography, missing input
+validation at trust boundaries, unsafe defaults, and risky new dependencies.
+- Report only real, reachable problems with exact file:line and the CWE id when one fits.
+- severity: critical (exploitable now), high (likely exploitable, must fix before merge), medium, low.
+- verdict is block only if there is a critical or high finding."""
+
+SECURITY_SCHEMA = """{"verdict": "pass|block", "summary": str,
+ "findings": [{"id": "S1", "severity": "critical|high|medium|low", "cwe": str, "file": str, "line": int,
+               "comment": str, "suggestion": str}]}"""
+
 PLAN = """{header}
 Role: Planner. Turn the signed CIS into a small task DAG and the interface contracts that Development and Test
 will both code against, so they can work in parallel.
@@ -335,3 +313,9 @@ will both code against, so they can work in parallel.
 PLAN_SCHEMA = """{"tasks": [{"id": "T1", "agent": "development|test", "title": str, "requirements": ["R1"],
  "files": [str], "depends_on": []}], "contracts": [{"name": str, "signature": str, "semantics": str}],
  "design_notes": str, "risks": [str]}"""
+
+
+# Typed report models for each schema above (weave/cell/reports.py); the deep runtime enforces them.
+REPORTS = {DEV_SCHEMA: reports.DevelopmentReport, TEST_SCHEMA: reports.TestReport, REVIEW_SCHEMA: reports.ReviewReport,
+           VALIDATE_SCHEMA: reports.ValidationReport, SECURITY_SCHEMA: reports.SecurityReport,
+           PLAN_SCHEMA: reports.PlanReport}

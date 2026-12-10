@@ -11,7 +11,7 @@ spec (.md/.docx/.pdf/.txt or pasted Jira/Confluence text)
   -> Planner -> task DAG + interface contracts .......................... G2: engineer approves plan
   -> Development || Test (parallel, own git worktree, write scopes)
   -> deterministic checks (tests, secret scan, write scope, dependency files) - fail fast, no LLM tokens
-  -> Code Review || Requirements Validator (traceability matrix, verdict per requirement)
+  -> Code Review || Requirements Validator (traceability matrix, verdict per requirement) || Security Audit
        blocking finding -> back to Development (max 3 rounds) -> else escalate to a human
   -> G3: human approves -> merge with WEAVE-Change / WEAVE-CIS / Approved-by trailers -> code graph rebuilt
 ```
@@ -37,6 +37,14 @@ Model backend (picked automatically, override with `WEAVE_BACKEND`):
 - `claude-cli`: runs `claude -p` with **all tools disabled** in an empty temp directory, so it uses your
   Claude Code login and needs no API key. Default when `ANTHROPIC_API_KEY` is unset.
 - `anthropic`: the Anthropic SDK (`ANTHROPIC_API_KEY` or an `ant auth login` profile), with refusal fallback.
+
+Agent loop (`WEAVE_AGENT_RUNTIME`):
+- `classic` (default): the JSON action loop in `weave/graph/agent_graph.py`. Works with either backend.
+- `deep`: a [Deep Agents](https://docs.langchain.com/oss/python/deepagents/overview) loop in
+  `weave/graph/deep_agent.py`, with native tool calls, context summarization, a read-only research sub-agent,
+  prompt caching, and Pydantic-validated reports (`weave/cell/reports.py`). Needs `WEAVE_BACKEND=anthropic`,
+  because the `claude-cli` backend runs with tools turned off. Governance is unchanged: every model call goes
+  through the gateway and every file tool through the policy engine.
 
 Tiers (from the design doc): small `claude-haiku-5-5`, default `claude-sonnet-5-5`, high `claude-opus-5-5`
 (planning for critical-risk changes).
@@ -66,7 +74,7 @@ Maintenance: `python -m weave verify` (audit chain plus doc histories), `python 
 | Tamper-evident audit (hash chain, every tool call logged *before* it runs) | `weave/control/audit.py`, `/audit` |
 | Cells (workload x platform: repo, scopes, checks, max autonomy) | `cells.toml`, `weave/cell/cells.py` |
 | Orchestrator + Planner, gates G1-G3, review loop, escalation, retry | `weave/cell/orchestrator.py` |
-| Agents: Spec Analyst, Planner, Development, Test, Code Review, Validator | `weave/cell/agents.py` |
+| Agents: Spec Analyst, Planner, Development, Test, Code Review, Validator, Security Audit | `weave/cell/agents.py` |
 | Shared decision log + broadcast conflict check, contract-first planning | `weave/cell/decisions.py` |
 | Workspace isolation (git worktree per change), sandboxed checks, write leases | `weave/cell/workspace.py`, `agents.py` |
 | Knowledge: AST code graph (commit-pinned) | `weave/knowledge/codegraph.py`, `/graph` |
@@ -122,6 +130,11 @@ from plan and handoffs, and tests that name the requirement id), check results, 
 set. The LLM part is a verdict per requirement (met/partial/not_met/unverifiable) with evidence. A must-have that
 is not met, or that has no test, blocks G3. Verdicts are never cached.
 
+**Security Audit.** A read-only (L1) LLM agent that runs in parallel with Code Review and the Validator once the
+deterministic checks pass. It audits the diff for injection, authorization gaps, secrets, unsafe deserialization,
+path traversal, SSRF, weak crypto and risky dependencies, and reports each finding with file:line, a CWE id and a
+severity. A critical or high finding blocks G3 and goes back to Development and Test as feedback for the next round.
+
 **Guardrails.** Input: secrets redacted before any model call (AWS, GitHub, Slack, private keys, credential-like
 values) and injection patterns flagged; the spec goes to a quarantined extractor with no tools, wrapped as
 untrusted data; every CIS field must cite a real sentence id or it is marked untraced. Tool results are wrapped
@@ -149,7 +162,7 @@ and `/trace/<id>` for the exact system prompt, messages and completion.
 - NATS JetStream -> SQLite `events` table with in-process listeners. A2A between cells is not built (one cell).
 - tree-sitter + language servers -> Python `ast` plus regex declarations for Go/TS/JS/Vue.
 - pgvector/Postgres, Neo4j -> SQLite + LlamaIndex local store.
-- Not built yet: semantic cache, Security Audit agent (only secret scan + dependency-file block), mutation
+- Not built yet: semantic cache, mutation
   testing, Knowledge Curator / self-learning loop, Jira/Confluence connectors (paste the text instead), SSO.
 
 ## Hardening (from independent security and correctness reviews)

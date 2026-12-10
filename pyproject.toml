@@ -23,6 +23,10 @@ dependencies = [
     "llama-index-embeddings-huggingface>=0.9.0",
     "tree-sitter>=0.27.0",
     "tree-sitter-language-pack<1.0",
+    "langgraph>=1",
+    "langgraph-checkpoint-sqlite>=2",
+    "deepagents>=0.7.48",
+    "pydantic>=2",
 ]
 
 [tool.uv]

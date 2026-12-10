@@ -96,8 +96,14 @@ def reindex_doc(doc_id: str) -> int:
     return len(nodes)
 
 
-def search(query: str, k: int = 6, doc_id: str | None = None):
+def search(query: str, k: int = 6, doc_id: str | None = None, trace: dict | None = None):
+    """Hybrid search. trace, when given, gets the count at each stage, for the RAG page and the audit trail."""
+    trace = {} if trace is None else trace
+    trace.update(chunks=0, pool=POOL, fused=0, kept=0, returned=0)
+    if _stamp() is None:  # nothing was ever indexed: answer without loading the embedding model
+        return []
     idx = _index()
+    trace["chunks"] = len(idx.docstore.docs)
     if not idx.docstore.docs or (doc_id and not SLUG.match(doc_id)):
         return []
     filters = MetadataFilters(filters=[MetadataFilter(key="doc_id", value=doc_id)]) if doc_id else None
@@ -108,13 +114,16 @@ def search(query: str, k: int = 6, doc_id: str | None = None):
         pass  # BM25 cannot be built when nothing matches the filter; vector search still works
     fused = QueryFusionRetriever(retrievers, similarity_top_k=POOL, num_queries=1, mode="reciprocal_rerank",
                                  use_async=False, llm=MockLLM()).retrieve(query)
+    trace["fused"] = len(fused)
     if not fused:
         return []
     texts = [f"{n.node.metadata['title']} > {n.node.metadata['section']}\n{n.node.get_content(metadata_mode='none')}"
              for n in fused]
     scores = list(_rerank_model().rerank(query, texts))
     ranked = [p for p in sorted(zip(scores, fused), key=lambda p: p[0], reverse=True) if p[0] >= config.MIN_SCORE]
+    trace["kept"] = len(ranked)
     ranked = ranked[:max(1, min(k, 20))]
+    trace["returned"] = len(ranked)
     return [{"doc_id": n.node.metadata["doc_id"], "title": n.node.metadata["title"], "section": n.node.metadata["section"],
              "version": n.node.metadata["version"], "commit": n.node.metadata["commit"],
              "author": n.node.metadata["author"], "text": n.node.get_content(metadata_mode="none"),

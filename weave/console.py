@@ -13,7 +13,7 @@ from .cell import cells, decisions, orchestrator, workspace
 from .control import audit, policy
 from .knowledge import codegraph, parse
 from .web import _badge, _csrf, _error, _mac, _page, _post, _when, app, e
-from . import live_pages  # noqa: E402
+from . import flow_pages, live_pages, rag_pages  # noqa: E402
 
 CID = re.compile(r"^\d{6}-[0-9a-f]{6}$")
 TID = re.compile(r"^[0-9a-f]{16}$")
@@ -45,7 +45,7 @@ def _money(v: float) -> str:
 STATUS_LABEL = {"intake": "Spec Analyst is reading the spec", "await_g1": "Waiting for you: sign the spec (G1)",
                 "planning": "Planner is drafting the plan", "await_g2": "Waiting for you: approve the plan (G2)",
                 "building": "Development + Test are working", "checking": "Running deterministic checks",
-                "reviewing": "Code Review + Validator are reviewing", "await_g3": "Waiting for you: approve the PR (G3)",
+                "reviewing": "Code Review, Validator and Security Audit are reviewing", "await_g3": "Waiting for you: approve the PR (G3)",
                 "escalated": "Needs you: agents stopped", "merged": "Merged", "approved": "Approved (merge by hand)",
                 "rejected": "Rejected", "failed": "Failed", "killed": "Killed"}
 YOU_NEED = {"await_g1": ("Sign the Change Intent Spec", "Check the requirements, answer open questions, then sign. "
@@ -53,7 +53,7 @@ YOU_NEED = {"await_g1": ("Sign the Change Intent Spec", "Check the requirements,
             "await_g2": ("Approve the plan", "Check the task list and interface contracts, then approve or send it back."),
             "await_g3": ("Approve the pull request", "Check the diff, test results, traceability and review findings. "
                                                      "Approving merges it."),
-            "escalated": ("Decide what happens next", "The agents stopped and need a human: retry, request changes or reject.")}
+            "escalated": ("Decide what happens next", "The agents stopped and need a human: approve and merge anyway, request changes, retry or reject.")}
 
 
 def status_badge(st: str) -> str:
@@ -209,7 +209,7 @@ def _plan_html(ch) -> str:
         warn += f'<div class="banner bad">Requirements with no task: {e(", ".join(p["uncovered"]))}</div>'
     if p.get("out_of_scope_files"):
         warn += f'<div class="banner warn">Planned files outside the agent write scope (writes will be denied): {e(", ".join(p["out_of_scope_files"]))}</div>'
-    level = {a: policy.effective_level(a, ch, cells.get(ch["cell"])) for a in ("development", "test", "review", "validator")}
+    level = {a: policy.effective_level(a, ch, cells.get(ch["cell"])) for a in ("development", "test", "review", "validator", "security")}
     return (f'{warn}<table><tr><th>Task</th><th>Agent</th><th>Title</th><th>Files</th><th>Reqs</th><th>After</th></tr>{rows}</table>'
             f'<h4>Interface contracts</h4><ul>{cons or "<li class=muted>none</li>"}</ul>'
             f'<h4>Design notes</h4><p>{e(str(p.get("design_notes", "")))}</p>'
@@ -232,6 +232,7 @@ def _evidence_html(ch) -> str:
     rnd = ch["round"]
     val = orchestrator.latest(ch["id"], "validation", rnd) or orchestrator.latest(ch["id"], "validation")
     rev = orchestrator.latest(ch["id"], "review", rnd) or orchestrator.latest(ch["id"], "review")
+    sec = orchestrator.latest(ch["id"], "security", rnd) or orchestrator.latest(ch["id"], "security")
     chk = orchestrator.latest(ch["id"], "checks", rnd) or orchestrator.latest(ch["id"], "checks")
     out = ""
     if chk:
@@ -258,6 +259,13 @@ def _evidence_html(ch) -> str:
                      f'<td class="small">{e(str(f.get("file")))}:{e(str(f.get("line")))}</td><td>{e(str(f.get("comment")))}'
                      f'<br><span class="muted">{e(str(f.get("suggestion", "")))}</span></td></tr>' for f in rev.get("findings", []))
         out += (f'<h4>Code Review: {e(str(rev.get("verdict")))}</h4><p>{e(str(rev.get("summary", "")))}</p>'
+                f'<table>{fs or "<tr><td class=muted>No findings.</td></tr>"}</table>')
+    if sec:
+        fs = "".join(f'<tr><td>{_badge(str(f.get("severity")), "bad" if f.get("severity") in ("critical", "high") else "")}</td>'
+                     f'<td class="small">{e(str(f.get("cwe", "")))}</td>'
+                     f'<td class="small">{e(str(f.get("file")))}:{e(str(f.get("line")))}</td><td>{e(str(f.get("comment")))}'
+                     f'<br><span class="muted">{e(str(f.get("suggestion", "")))}</span></td></tr>' for f in sec.get("findings", []))
+        out += (f'<h4>Security Audit: {e(str(sec.get("verdict")))}</h4><p>{e(str(sec.get("summary", "")))}</p>'
                 f'<table>{fs or "<tr><td class=muted>No findings.</td></tr>"}</table>')
     return out or '<p class="muted">No evidence yet.</p>'
 
@@ -309,13 +317,28 @@ def change_page(cid: str):
                 + "<h4>Or send it back</h4>" + _post(f"/change/{cid}/g2/reject", "Re-plan", "",
                                                      '<textarea name="comment" required placeholder="What should change in the plan?"></textarea>')
                 + "</div>")
-    elif st in ("await_g3", "escalated"):
+    elif st == "await_g3" or (st == "escalated" and ch["worktree"]):
+        if st == "await_g3":
+            approve = _post(f"/change/{cid}/g3/approve", "Approve and merge", "primary", comment)
+        else:
+            open_items = orchestrator.unresolved(ch)
+            items = "".join(f"<li>{e(x)}</li>" for x in open_items) or "<li>Nothing recorded as open in this round.</li>"
+            approve = (f'<h4>Approve anyway and merge</h4><p>You accept the branch as it is. This overrides what the '
+                       f'agents could not resolve in round {ch["round"] + 1}:</p><div class="banner warn"><ul>{items}</ul></div>'
+                       + _post(f"/change/{cid}/escalation/approve", "Approve and merge", "primary",
+                               '<textarea name="comment" required placeholder="Why is it OK to merge despite this? (recorded in the audit trail)"></textarea>'))
         gate = (f'<div class="card you"><h3>{"G3: approve the pull request" if st == "await_g3" else "Escalated: the agents stopped"}</h3>'
-                + (_post(f"/change/{cid}/g3/approve", "Approve and merge", "primary", comment) if st == "await_g3" else "")
-                + "<h4>Request changes (goes back to Development)</h4>"
+                + approve
+                + "<h4>Or request changes (goes back to Development with your feedback)</h4>"
                 + _post(f"/change/{cid}/g3/changes", "Request changes", "",
                         '<textarea name="comment" required placeholder="What has to change?"></textarea>')
+                + ('<p class="small muted">Retry from last safe step (above) gives the agents a fresh set of rounds without new feedback.</p>'
+                   if st == "escalated" else "")
                 + f"{_evidence_html(ch)}</div>")
+    elif st == "escalated":
+        gate = ('<div class="card you"><h3>Escalated before anything was built</h3><p>There is no branch to approve yet. '
+                'Use <b>Retry from last safe step</b> (above) to send the change back through intake or the plan gate, '
+                'or reject it.</p></div>')
     diff = ""
     if ch["worktree"] and ch["plan"].get("base_sha") and Path(ch["worktree"]).exists():
         try:
@@ -332,8 +355,8 @@ def change_page(cid: str):
                      for t in trace_rows)
     head = (f'<h2>{e(ch["title"])}</h2><p class="muted">{cid} · cell {e(ch["cell"] or "routing")} · sponsor {e(ch["sponsor"])} · '
             f'{_money(ch["spent"])} of {_money(ch["budget"])} · {ch["tokens"]} tokens · '
-            f'{"agents working" if active else "idle"} · <a href="/audit?change={cid}">audit trail</a></p>')
-    body = (head + _steps(ch) + banner + f'<p>{" ".join(ctl)}</p>' + gate
+            f'{"agents working" if active else "idle"} · <a href="/change/{cid}/flow">live flow</a> · <a href="/audit?change={cid}">audit trail</a></p>')
+    body = (head + _steps(ch) + banner + f'<p>{" ".join(ctl)}</p>' + gate + flow_pages.flow_card(ch) + rag_pages.change_card(ch)
             + f'<div class="card"><details {"open" if st == "await_g1" else ""}><summary><b>Change Intent Spec</b></summary>{_cis_html(ch)}</details></div>'
             + f'<div class="card"><details {"open" if st in ("await_g2", "await_g1") else ""}><summary><b>Plan (task DAG)</b></summary>{_plan_html(ch)}</details></div>'
             + (f'<div class="card"><details><summary><b>Evidence</b></summary>{_evidence_html(ch)}</details></div>' if st not in ("await_g3", "escalated") and ch["worktree"] else "")
@@ -406,6 +429,11 @@ def g3_approve(cid: str, csrf: str = Form(...), comment: str = Form("")):
 @app.post("/change/{cid}/g3/changes")
 def g3_changes(cid: str, csrf: str = Form(...), comment: str = Form(...)):
     return _act(cid, csrf, orchestrator.request_changes_g3, cid, comment)
+
+
+@app.post("/change/{cid}/escalation/approve")
+def escalation_approve(cid: str, csrf: str = Form(...), comment: str = Form(...)):
+    return _act(cid, csrf, orchestrator.approve_escalation, cid, comment)
 
 
 @app.post("/change/{cid}/reject")
