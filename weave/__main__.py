@@ -40,6 +40,20 @@ def main():
     rs.add_argument("-k", type=int, default=5)
     rs.add_argument("--no-rerank", action="store_true")
     rs.add_argument("--context", action="store_true", help="print the packed, cited context block")
+    ab = sub.add_parser("rag-ablation", help="compare change outcomes with and without each knowledge source "
+                                             "(real model calls; prints the plan unless --run)")
+    ab.add_argument("--spec", action="append", help="spec file (repeatable); default demo/specs/pvc-single-restore.md")
+    ab.add_argument("--variant", action="append", help="full, no-code-rag, no-designs, no-graph-tools, none")
+    ab.add_argument("--repeats", type=int, default=1)
+    ab.add_argument("--out", default="ablation-results")
+    ab.add_argument("--timeout", type=int, default=3600, help="seconds per change")
+    ab.add_argument("--run", action="store_true", help="actually run (spends model budget)")
+    ao = sub.add_parser("rag-ablation-one", help=argparse.SUPPRESS)  # one run, inside its own WEAVE_HOME
+    ao.add_argument("--variant", required=True)
+    ao.add_argument("--spec", required=True)
+    ao.add_argument("--repeat", type=int, default=0)
+    ao.add_argument("--out", required=True)
+    ao.add_argument("--timeout", type=int, default=3600)
     re_ = sub.add_parser("rag-eval", help="measure retrieval quality on a golden question set")
     re_.add_argument("--golden", default="tests/rag/golden_rw.toml")
     re_.add_argument("--no-rerank", action="store_true")
@@ -53,6 +67,23 @@ def main():
             print(cli.fetch_models())
         elif a.cmd == "rag-ingest":
             print(cli.ingest(pg, a.repo, fetch=not a.no_fetch))
+        elif a.cmd in ("rag-ablation", "rag-ablation-one"):
+            import json
+            from dataclasses import asdict
+            from pathlib import Path
+
+            from .rag import ablation
+            if a.cmd == "rag-ablation-one":
+                res = ablation.run_one(a.variant, Path(a.spec), a.repeat, a.timeout)
+                Path(a.out).write_text(json.dumps(asdict(res)), encoding="utf-8")
+                return
+            specs = [Path(s) for s in (a.spec or [config.ROOT / "demo" / "specs" / "pvc-single-restore.md"])]
+            variants = a.variant or list(ablation.VARIANTS)
+            if not a.run:
+                print(ablation.plan(specs, variants, a.repeats))
+                return
+            ablation.run(specs, variants, a.repeats, Path(a.out), confirm=True, timeout_s=a.timeout)
+            print((Path(a.out) / "report.md").read_text(encoding="utf-8"))
         elif a.cmd == "rag-eval":
             from pathlib import Path
             print(cli.evaluate_index(pg, Path(a.golden), rerank=not a.no_rerank))

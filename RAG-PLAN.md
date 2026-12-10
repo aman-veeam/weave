@@ -411,6 +411,12 @@ real models, and `-m "not models"` skips them.
 5. **GitHub webhook:** re-index on push instead of polling. Gateway: cache eviction on `rag.index.changed`.
 6. **Quality:** ~~drop boilerplate (`LICENSE`) from agent context~~ (done); grow the golden set beyond 24 questions; decide
    on GPU re-ranking.
+7. **Measure end-to-end impact, not just retrieval.** `rag-eval` shows the right passage is found; it does not
+   show that agents produce better changes. `python -m weave rag-ablation` runs the same specs with each knowledge
+   source switched off (variants `full`, `no-code-rag`, `no-designs`, `no-graph-tools`, `none`), each in its own
+   WEAVE_HOME and policy copy, through G1 and G2 and never past G3, and reports per variant: reached G3, escalations,
+   rounds, cost, tokens and time (`weave/rag/ablation.py`). It uses real model calls, so without `--run` it only
+   prints the plan. Needs more than the one demo spec, and `--repeats 3` or more, before drawing conclusions.
 
 ---
 
