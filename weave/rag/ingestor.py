@@ -99,6 +99,26 @@ class Ingestor:
                 reports.append(BranchReport(source.name, state.branch, state.indexed_sha, "removed"))
         return reports
 
+    # ---- documents that do not live in git (approved design docs) ---------------------------------------------
+
+    def sync_documents(self, repo: str, branch: str, docs: dict[str, tuple[str, SourceFile]]) -> BranchReport:
+        """Make (repo, branch) hold exactly these documents: path -> (version id, file). Every document is
+        re-chunked, but unchanged text is never re-embedded (embedding cache); documents not given are removed."""
+        report = BranchReport(repo, branch, "", "full")
+        nodes_by_file = {path: self._nodes_for(repo, branch, version, f) for path, (version, f) in docs.items()}
+        self._embed([n for nodes in nodes_by_file.values() for n in nodes], report)
+        store = self._table.store
+        for path in sorted(self._table.paths(repo, branch) - set(docs)):
+            store.delete(ref_doc_id(repo, branch, path))
+            report.files_deleted += 1
+        for path, nodes in nodes_by_file.items():
+            store.delete(ref_doc_id(repo, branch, path))
+            if nodes:
+                store.add(nodes)
+            report.files_indexed += 1
+            report.chunks_written += len(nodes)
+        return report
+
     def remove_branch(self, repo: str, branch: str):
         self._table.store.delete_nodes(filters=FilterBuilder().equals("repo", repo).equals("branch", branch).build())
         self._states.delete(repo, branch)

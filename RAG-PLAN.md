@@ -373,6 +373,7 @@ is re-indexed:
 | Security Audit agent | search across the cell's repo and shared libraries | policy may allow restricted data only for a **local** model | **Planned** |
 | Learning loop: Eval gate | `rag-eval` on the golden set (recall@k, MRR, latency) | add golden questions; block promotion if recall drops | eval **Built**, gate **Planned** |
 | Learning loop: Knowledge Curator | — | curated answers become golden questions | **Planned** |
+| Knowledge service: design docs (`weave/knowledge`) | approved design docs searchable as repo `design-docs`, `source="design"`, side by side with `search_designs` | provide the design-doc eval set; decide on switching (section 8) | indexing **Built** (opt-in), switch **Not decided** |
 
 ## 7. Running it
 
@@ -385,6 +386,7 @@ python -m weave rag-fetch-models               # once: pinned models (2.4 GB) in
 python -m weave rag-ingest                     # index rag_sources.toml (incremental on reruns)
 python -m weave rag-status                     # health, migrations, indexed branches
 python -m weave rag-eval --no-rerank           # quality on tests/rag/golden_rw.toml
+python -m weave rag-designs-sync               # optional: approved design docs as repo design-docs
 ```
 
 **Tests:** `uv run python -m pytest tests/rag`. They need the local Postgres. The tests marked `models` load the
@@ -411,6 +413,14 @@ real models, and `-m "not models"` skips them.
 5. **GitHub webhook:** re-index on push instead of polling. Gateway: cache eviction on `rag.index.changed`.
 6. **Quality:** ~~drop boilerplate (`LICENSE`) from agent context~~ (done); grow the golden set beyond 24 questions; decide
    on GPU re-ranking.
+7. **One store for design docs (decision pending, with the `weave/knowledge` owner).** Today approved design docs
+   have their own index (`weave/knowledge/index.py`: bge-small, BM25, MiniLM re-ranker, files on disk) behind
+   `search_designs`. `rag-designs-sync` now also indexes them here (`weave/rag/designs.py`, same rule: latest
+   approved commit, quarantine respected), without changing `search_designs`. Switch `search_designs` to this
+   service only if it matches or beats `index.py` on the design-doc eval set (47 answerable + 14 unanswerable
+   questions; not in the repo yet), including the "not covered" cut-off that `index.py` already has
+   (`MIN_SCORE`). Until then, two things to align: the audit rule (`rag.retrieve` stores up to 300 characters of
+   query text; `rag.search` stores only its sha256) and the query instruction.
 
 ---
 

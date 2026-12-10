@@ -13,7 +13,7 @@ class FakeService:
     def search(self, query, ctx, **kw):
         self.calls.append((query, ctx, kw))
         if kw.get("source") not in (None, "code", "doc"):
-            raise ValueError("source must be 'code' or 'doc'")
+            raise ValueError("source must be 'code', 'doc' or 'design'")
         return self.hits
 
     def context(self, hits):

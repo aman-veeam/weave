@@ -99,8 +99,8 @@ class KnowledgeRetriever:
         if branches:
             b.one_of("branch", list(branches))
         if source:
-            if source not in ("code", "doc"):
-                raise ValueError("source must be 'code' or 'doc'")
+            if source not in ("code", "doc", "design"):
+                raise ValueError("source must be 'code', 'doc' or 'design'")
             b.equals("source", source)
         return b
 
