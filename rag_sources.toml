@@ -37,3 +37,15 @@ branches = ["*"]
 name = "pd-compare-lab"
 url = "https://github.com/RW-AMER-PROD-TEST/pd-compare-lab.git"
 branches = ["*"]
+
+# RW-WEAVE-PROD-TEST: the same repos with real code, tests and docs (pushed 2026-12-11). Names are prefixed so they
+# do not clash with the RW-AMER-PROD-TEST clones above.
+[[repos]]
+name = "weave-auth-service"
+url = "https://github.com/RW-WEAVE-PROD-TEST/auth-service.git"
+branches = ["*"]
+
+[[repos]]
+name = "weave-data-pipeline"
+url = "https://github.com/RW-WEAVE-PROD-TEST/data-pipeline.git"
+branches = ["*"]

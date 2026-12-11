@@ -33,7 +33,7 @@ repo, branch, file, lines and commit. No code or question leaves our network: th
         │                                  PostgreSQL 16 + pgvector (vectors + full-text + metadata)
         ▼                                                        │
    Gateway cache eviction (planned)                             ▼
-                                 Retriever: vector + keyword search → fuse (RRF) → optional re-rank → cite
+                                 Retriever: vector + keyword + code-graph lists → fuse (RRF) → optional re-rank → cite
                                                                  │
              ┌──────────────────┬──────────────────┬─────────────┴──────────┐
              ▼                  ▼                  ▼                        ▼
@@ -57,8 +57,8 @@ repo, branch, file, lines and commit. No code or question leaves our network: th
 
 | Mode | Right file in the top 5 | Time per query (laptop CPU) | Used by |
 |---|---|---|---|
-| Fusion only (no re-ranker) | 79–83% | ~1.5 s | WEAVE agents |
-| With the re-ranker | 96% | ~23 s | MCP server, evaluation |
+| Fusion only (no re-ranker) | 92% (was 79–83% before the keyword and graph lists, 2026-12-11) | ~1.5 s | WEAVE agents |
+| With the re-ranker | 96% (unchanged; recall@1 0.92 and MRR@10 0.944, were 0.96 and 0.965) | ~23 s | MCP server, evaluation |
 
 **Freshness:**
 - Every passage carries the commit it was indexed at.
@@ -277,7 +277,7 @@ One agent search leaves this trail in WEAVE's hash-chained audit log, all under 
 | Event | Written by | Fields |
 |---|---|---|
 | `tool.call` / `policy.deny` | policy engine, per tool call (deny also for the Context step, with `step: "context"`) | agent, run, task, rule, reason, args with `query_chars` + `query_sha256` |
-| `rag.search` | retriever, per search | `actor` (`development:<run>`, `mcp`, `cli`), `purpose` (`context`, `tool`, `grounding`, `mcp`, `cli`), `query_chars`, `query_sha256`, `repos`, `branches`, `source`, `reranked`, and per hit, in order: `hits` (citations), `scores`, `fused_ranks` |
+| `rag.search` | retriever, per search | `actor` (`development:<run>`, `mcp`, `cli`), `purpose` (`context`, `tool`, `grounding`, `mcp`, `cli`), `query_chars`, `query_sha256`, `repos`, `branches`, `source`, `reranked`, and per hit, in order: `hits` (citations), `scores`, `fused_ranks`, `lists` (which ranked lists found it: `dense`, `keyword`, `identifier`, `graph`) |
 | `rag.packed` | integration, when hits go to a model | `purpose`, `given` (citations the model actually received), `dropped`, `tokens`, `budget` |
 
 - **What was asked:** the query text is never stored. Its sha256 links `tool.call` and `rag.search` together and to
@@ -350,7 +350,8 @@ is re-indexed:
 
 - **Database:** `weave_knowledge`, schema `knowledge`.
 - **Chunks:** in `data_code_chunks`, which is the LlamaIndex table layout: `halfvec(1024)`, an HNSW cosine
-  index, `simple` full-text and JSONB metadata.
+  index, `simple` full-text and JSONB metadata, plus our own `identifier_tsv` column (identifiers split into words,
+  GIN index; migration 003, filled by the ingestor, or by `rag-backfill-identifiers` for older rows).
 - **Supporting tables:** `index_state` holds the last indexed commit per (repo, branch, model); `embedding_cache`
   holds vectors keyed by sha256(text) and model.
 - Details are in Appendix A.4. Migrations are numbered SQL files in `weave/rag/migrations/` and are applied by
@@ -384,6 +385,7 @@ docker compose up -d                           # Postgres + pgvector on 127.0.0.
 python -m weave rag-migrate                    # schema
 python -m weave rag-fetch-models               # once: pinned models (2.4 GB) into C:\weave-data\models
 python -m weave rag-ingest                     # index rag_sources.toml (incremental on reruns)
+python -m weave rag-backfill-identifiers       # once after migration 003: split-identifier keywords for chunks indexed before it
 python -m weave rag-status                     # health, migrations, indexed branches
 python -m weave rag-eval --no-rerank           # quality on tests/rag/golden_rw.toml
 python -m weave rag-designs-sync               # optional: approved design docs as repo design-docs
@@ -411,8 +413,10 @@ real models, and `-m "not models"` skips them.
 4. **Vault:** split reader and writer roles, rotating credentials with reconnect on auth failure, and a GitHub App
    token for private repos (4.4).
 5. **GitHub webhook:** re-index on push instead of polling. Gateway: cache eviction on `rag.index.changed`.
-6. **Quality:** ~~drop boilerplate (`LICENSE`) from agent context~~ (done); grow the golden set beyond 24 questions; decide
-   on GPU re-ranking.
+6. **Quality:** ~~drop boilerplate (`LICENSE`) from agent context~~ (done); ~~split identifiers for keyword search
+   (A.6.2)~~ (done 2026-12-11); grow the golden set beyond 24 questions, with questions that name functions and classes,
+   because the graph list is not empty for only 1 of the 24 (the OIDC question, where the right file was already
+   first) and changes no rank (only 3 of the 7 repos are WEAVE cells, with 5 to 44 graph nodes each); decide on GPU re-ranking.
 7. **One store for design docs (decision pending, with the `weave/knowledge` owner).** Today approved design docs
    have their own index (`weave/knowledge/index.py`: bge-small, BM25, MiniLM re-ranker, files on disk) behind
    `search_designs`. `rag-designs-sync` now also indexes them here (`weave/rag/designs.py`, same rule: latest
@@ -557,7 +561,7 @@ ingest.
 | D4 | Re-ranker | **Qwen3-Reranker-0.6B**, custom post-processor (section 6.1) | Project owner, 2026-12-02 |
 | D5 | Chunking | **LlamaIndex `CodeSplitter` (tree-sitter)** for code, `SentenceSplitter` for docs and config | Project owner, 2026-12-02 |
 | D6 | Framework vs own code | **LlamaIndex** (`PGVectorStore`, `IngestionPipeline`, `QueryFusionRetriever`) with a thin `weave/rag/` layer | Project owner, 2026-12-02 |
-| D7 | Keyword search | **Postgres full-text (`simple` config) + reciprocal-rank fusion** (section 6.2) | Project owner, 2026-12-02 |
+| D7 | Keyword search | **Postgres full-text (`simple` config) + reciprocal-rank fusion** (section 6.2). Revised 2026-12-11: full-text over identifiers split into words (`identifier_tsv`), replacing the plain-text column, and a code-graph list as a third ranked list | Project owner, 2026-12-02; revision by the knowledge-service workstream, measured in Appendix B |
 | D8 | How colleagues access it | **Demo: the developer laptop serves the Knowledge API; Postgres stays private on the laptop** (section 13). A shared server comes later. | Project owner, 2026-12-02 |
 
 ---
@@ -569,7 +573,7 @@ tables of our own around it. One Postgres database, `weave_knowledge`.
 
 | Table | Owner | Holds |
 |---|---|---|
-| `data_code_chunks` | LlamaIndex `PGVectorStore` | One row per chunk: `text`, `metadata_` (JSON), `node_id`, `embedding` (1024 dims), `text_search_tsv` (full-text, because `hybrid_search=True`) |
+| `data_code_chunks` | LlamaIndex `PGVectorStore` | One row per chunk: `text`, `metadata_` (JSON), `node_id`, `embedding` (1024 dims), `text_search_tsv` (full-text, because `hybrid_search=True`), `identifier_tsv` (ours, migration 003: identifiers split into words, GIN index) |
 | `data_design_chunks` | LlamaIndex `PGVectorStore` | Same shape, for design-doc sections (kept separate so code and docs can be searched apart or together) |
 | docstore / ingestion-cache tables | LlamaIndex Postgres docstore + kvstore | Hash of each source file and each chunk, so unchanged files and unchanged chunks are skipped (no re-embedding) |
 | `index_state` | ours | `(repo, branch) -> indexed_sha, model_id, updated_at`: which commit is searchable, with which embedder |
@@ -631,20 +635,29 @@ line/symbol metadata, the Qwen3 re-ranker, packing, SHA tracking and audit.
 ### A.6 Retrieval pipeline, step by step
 
 1. **Access filter first:** build LlamaIndex `MetadataFilters` from the `AccessContext` and request
-   (`access_class != restricted` unless allowed, `repo in [...]`, `source`). They apply inside both searches below.
+   (`access_class != restricted` unless allowed, `repo in [...]`, `source`). They apply inside every list below, in
+   the SQL of that list (`FilterBuilder.build()` for LlamaIndex's dense search, `FilterBuilder.sql()` for ours).
 2. **Dense search:** `index.as_retriever(vector_store_query_mode="default", similarity_top_k=40)`. The query is
    embedded with the Qwen3 query instruction.
-3. **Keyword search (D7):** `index.as_retriever(vector_store_query_mode="sparse", sparse_top_k=40)`, which runs
-   Postgres full-text (`text_search_tsv`, `ts_rank`) inside `PGVectorStore`.
-4. **Fuse:** `QueryFusionRetriever([dense, sparse], mode="reciprocal_rerank", num_queries=1)` (RRF, no extra LLM
-   queries).
+3. **Keyword search (D7):** our own query (`KeywordRetriever`, `VectorTable.search_keywords`) on `identifier_tsv`, a
+   `tsvector` of the chunk's identifiers split into words, `ts_rank` (details in 6.2). It replaced LlamaIndex's
+   sparse mode (`text_search_tsv`, plain `ts_rank`) on 2026-12-11 because it measured better (Appendix B).
+3b. **Graph search:** `GraphRetriever`. Find the symbols the question names, look them up in the code graph of the
+   WEAVE cell that owns the repo, and rank the chunks that define them first, then their 1-hop callers, tests and
+   callees (`calls`, `tested_by`), then their import neighbours. Only for a cell's base branch, and only while the
+   branch is indexed at the commit the graph was built at; otherwise the list is empty (`graph_signal.py`).
+4. **Fuse:** weighted reciprocal-rank fusion of the three lists (`fusion.py`): score = sum of weight / (60 + rank).
+   Weights default to 1 and live in `RetrievalSettings`. LlamaIndex's `QueryFusionRetriever` does not fit: in RRF mode
+   it ignores weights and does not say which list found a node, and we need both (the audit event lists them).
 5. **Re-rank:** `Qwen3Rerank` scores each (query, chunk) pair and returns a relevance between 0 and 1.
 6. **Cut off** below the measured "not covered" threshold; keep the top `k` (default 8).
 7. **Pack:** merge neighbouring hits from the same file, header `path:start-end @ commit_sha[:10] (symbol)`,
    stop at the token budget (default 6k), wrap in WEAVE's untrusted-data envelope (`agents.wrap`).
-8. **Audit:** `audit.record(caller, "rag.search", ...)` with the query hash, hit paths and commit SHAs.
+8. **Audit:** `audit.record(caller, "rag.search", ...)` with the query hash, hit paths and commit SHAs, and for each
+   hit the lists that found it (`lists`, for example `["dense", "keyword", "graph"]`).
 
-Starting numbers (40 / 40 / 8 / 6k) are guesses; the eval in phase 2 sets the real ones.
+Starting numbers (40 / 40 / 8 / 6k) are guesses; the eval in phase 2 sets the real ones. The graph list holds at most
+20 chunks (`graph_top_k`).
 
 #### 6.1 The Qwen3 re-ranker (D4)
 
@@ -663,10 +676,21 @@ document answer the query? yes/no", and the relevance is the probability of "yes
 
 - `text_search_config="simple"`: no stemming and no stop-word removal, so `RestoreJob` and `restore_pvc` stay
   searchable as written.
-- **Known gap:** `PGVectorStore` builds `text_search_tsv` from the chunk text only, so `restorePvc` is one token and
-  a search for "restore pvc" will not match it by keyword (vector search usually still finds it). If the eval shows
-  identifier misses, add our own extra `tsvector` column with split identifiers (camelCase / snake_case) and a small
-  custom sparse query. Not done up front: measure first.
+- **Known gap, closed 2026-12-11:** `PGVectorStore` builds `text_search_tsv` from the chunk text only, so `restorePvc`
+  is one token and a search for "restore pvc" did not match it by keyword. Now there is our own `tsvector` column,
+  `identifier_tsv` (migration 003, GIN index), written by the ingestor with `to_tsvector('simple', ...)` over text we
+  build in Python (`identifiers.py`): every identifier-like token in the path, the symbol and the chunk text as one
+  lower-case word (`restorePvc` and `restore_pvc` both give `restorepvc`) followed by its parts (`restore`, `pvc`;
+  camelCase, PascalCase, snake_case, kebab-case, acronyms such as `HTTPServer` and digits; parts of one character are
+  dropped). The query is expanded the same way and searched as an OR. Chunks indexed before migration 003 get their
+  words from `python -m weave rag-backfill-identifiers` (`rag-status` shows how many are missing).
+- **Scoring is not BM25, on purpose.** Postgres has no inverse document frequency, and a new search engine was out of
+  scope. Two measured choices stand in for it: question words (`what`, `is`, `the`, ...) are dropped from the query
+  (without that the keyword list matched almost everything and recall@5 fell from 0.79 to 0.62), and the rank is plain
+  `ts_rank`. `ts_rank_cd` (cover density, flags 0, 32 and 33) and length normalisation (flags 1 and 33) were never better
+  and often one question worse (Appendix B). With 24 questions that is weak evidence; re-measure when the golden set grows.
+- **Ties:** `ts_rank` often gives equal scores, and the plain sparse list broke them by physical row order, so rewriting
+  rows (an UPDATE, a VACUUM FULL) moved recall by one question. Our query breaks ties on the row id.
 
 ---
 
@@ -764,7 +788,8 @@ Agents: the read-only MCP server (`python -m weave mcp`) now has a `search_knowl
 | `embedding_cache.py` + migration 002 | `(sha256 of embedded text, model) -> vector`; identical text is embedded once |
 | `ingestor.py` | `Ingestor.sync_repo / ingest_branch`: full or incremental per branch, removes vanished branches |
 | `reranker.py` | `QwenReranker`: sentence-transformers CrossEncoder; score = sigmoid(log-odds yes/no) |
-| `retriever.py` | `KnowledgeRetriever`: safe filters -> dense + full-text -> RRF -> re-rank -> top k, audited |
+| `retriever.py` | `KnowledgeRetriever`: safe filters -> dense + keyword + graph lists -> weighted RRF -> re-rank -> top k, audited (lists per hit) |
+| `identifiers.py`, `lists.py`, `fusion.py`, `graph_signal.py` (2026-12-11) | identifier splitting; the keyword (`identifier_tsv`) and graph lists; weighted RRF that remembers which list found a chunk; symbols in a query -> places in a cell's code graph |
 | `packer.py` | `ContextPacker`: merge neighbouring hits, cite `repo@branch path:lines @ commit (symbol)`, token budget, untrusted envelope |
 | `evaluation.py` | recall@1/@5, MRR@10, latency on a golden set |
 | `service.py` | `KnowledgeService`: wires everything; models load lazily |
@@ -793,6 +818,90 @@ Agents: the read-only MCP server (`python -m weave mcp`) now has a `search_knowl
 
 Ingestion: 31 branches, 273 chunks, 42 embeddings computed (the rest reused from the cache), 2 min 40 s including
 model load and fetches; a rerun with no changes indexes nothing.
+
+#### 2026-12-11: keyword search on split identifiers, and the code graph as a third list
+
+Same 24 questions, same index (284 chunks, 32 branches), no re-ranker unless stated. Lists are dense (pgvector),
+"plain keyword" (LlamaIndex sparse, `ts_rank` on the chunk text), "identifier keyword" (new: `identifier_tsv`, query
+without question words) and graph. Fusion is RRF, k = 60, equal weights, top 20 fused.
+
+| Setup | recall@1 | recall@5 | MRR@10 |
+|---|---|---|---|
+| Baseline: dense + plain keyword, first run (before any change) | 0.79 | 0.83 | 0.814 |
+| Baseline again, same code, after the backfill rewrote the rows | 0.75 | 0.79 | 0.796 |
+| Dense only | 0.83 | 0.83 | 0.847 |
+| Plain keyword only | 0.42 | 0.46 | 0.427 |
+| Dense + plain + identifier keyword, query keeps question words | 0.58 | 0.62 | 0.603 |
+| Dense + plain + identifier keyword | 0.79 | 0.79 | 0.824 |
+| Dense + identifier keyword, `ts_rank_cd` flags 32 | 0.75 | 0.88 | 0.809 |
+| Dense + identifier keyword, `ts_rank` flags 1 (length normalised) | 0.79 | 0.88 | 0.828 |
+| Dense + identifier keyword, `ts_rank` flags 0 | 0.79 | 0.92 | 0.854 |
+| Dense + plain keyword + graph | 0.75 | 0.79 | 0.796 |
+| Dense + identifier keyword + graph | 0.79 | 0.92 | 0.854 |
+| Dense + plain + identifier keyword + graph | 0.79 | 0.79 | 0.824 |
+| **Default now: dense + identifier keyword + graph, `rag-eval --no-rerank` (final code and backfill)** | **0.79** | **0.92** | **0.868** |
+| Default now with the re-ranker (top 20), `rag-eval` | 0.92 | 0.96 | 0.944 |
+
+What this shows:
+- **The first identifier list made things worse (0.79 to 0.62 at recall@5).** With `simple` config and an OR query,
+  words like `what`, `is` and `the` match nearly every chunk, and `ts_rank` has no inverse document frequency to
+  discount them. Dropping question words from the query (`identifiers.STOPWORDS`) fixed it.
+- **The identifier list is better than the plain keyword list, not just an addition to it.** Next to the plain
+  list the gain is small (0.79 / 0.79 / 0.824); replacing it gives 0.92 at recall@5. So the plain list is no longer
+  queried (`text_search_tsv` stays in the table, because LlamaIndex creates it).
+- **Rank function:** plain `ts_rank` was best or tied; cover density (`ts_rank_cd`) and length normalisation did not
+  help. The differences are one question, so this is a weak preference, not a finding.
+- **The first baseline moved by one question after an UPDATE** (0.83 to 0.79 at recall@5, same code, same data):
+  the plain list broke `ts_rank` ties by physical row order. Compare variants only within one run of one index state.
+- **The graph list changed no rank on this set.** It returned chunks for 1 of the 24 questions (the OIDC question; it
+  found `app/oidc.py`, which dense search already ranked first). Only 3 of the 7 repos are cells, with 5 to 44 graph
+  nodes, and almost no question names a function. It is on by default because it never lowered recall and the unit tests
+  show it ranks the defining chunk and then a caller first for a question that names a symbol. Measure it again on
+  questions that name symbols.
+- **With the re-ranker, recall@5 is the same (0.96) but recall@1 fell from 0.96 to 0.92 and MRR@10 from 0.965 to
+  0.944**: one question moved from rank 1 to a lower rank. The re-ranker sees the top 20 of the fused list, and the keyword
+  list now fills it differently. Within noise for 24 questions; check it again on a larger golden set. The one miss
+  at recall@5 is "When does the nightly warehouse DAG run?".
+- Not adopted: a higher dense weight (2:1 gave 0.88 / 0.92 / 0.908) and a smaller RRF k (k = 10 gave 0.83 / 0.96 /
+  0.880). Both were tried on the same 24 questions they would be tuned on, and differ from the default by one or two
+  questions. Revisit with a bigger golden set.
+- Rows 2 to 12 were computed offline from lists captured once per question (the numbers are exact, the fusion is
+  the same code); the last two rows are the real `rag-eval` commands. The offline default (0.854 MRR) and the command
+  (0.868) differ because the offline lists were captured before identifiers with non-ASCII letters were kept whole
+  and the index was backfilled again. Median latency was 5.9 s per query during these runs, but the laptop was busy
+  with other jobs, so latency is not comparable with the rows above.
+
+#### 2026-12-11: RW-WEAVE-PROD-TEST repos, and an identifier list
+
+`rag_sources.toml` now also indexes `weave-auth-service` and `weave-data-pipeline`, the RW-WEAVE-PROD-TEST copies
+with real code, tests and docs. The new golden set `tests/rag/golden_rw_weave.toml` has 30 questions in three
+kinds: 12 plain English, 10 identifiers written as words ("issue access token"), 8 exact identifiers
+(`AUTH_MAX_LOGIN_ATTEMPTS`, `parse_row`).
+
+Both orgs hold the same two repos, so an unscoped search often returns the other org's identical file, which the
+golden set counts as a miss. Agents search inside their cell's repo, so the **scoped** rows (search limited to the
+question's repo) are the ones that matter. No re-ranker; laptop CPU.
+
+| Setup | RW-WEAVE (30) R@1 / R@5 / MRR, scoped | RW-AMER (24) R@1 / R@5 / MRR, scoped |
+|---|---|---|
+| Before (main: dense + plain full text) | 0.43 / 0.93 / 0.636 | 0.71 / 0.88 / 0.776 |
+| Split-identifier keyword + graph | 0.53 / 0.87 / 0.700 | 0.79 / 0.92 / 0.861 |
+| **+ identifier list (default, weight 1)** | **0.53 / 0.90 / 0.707** | **0.75 / 0.92 / 0.840** |
+| + identifier list, weight 2 | 0.57 / 0.90 / 0.718 | 0.75 / 0.92 / 0.830 |
+
+Unscoped, the old search falls to 0.58 recall@5 on RW-AMER once the RW-WEAVE copies are indexed; the new one keeps
+0.88.
+
+- **Identifier list.** The split-identifier keyword list found `app/config.py` for `AUTH_MAX_LOGIN_ATTEMPTS`, but
+  equal-weight fusion let `docs/DESIGN.md`, which repeats "auth" and "login", outrank it. The fourth list holds the
+  chunks that contain a compound identifier from the query as a whole word (`authmaxloginattempts`). It is empty for
+  plain-English queries. On the exact-identifier questions it lifts scoped recall@5 from 0.88 to 1.00.
+- **Cost.** One RW-AMER question loses first place: "TypeScript" counts as a compound identifier, so the list fires
+  for a question that was really plain English. Over both sets, weight 1 gives one more question in the top 5 and a
+  near-identical MRR; weight 2 changes nothing material. Weight 1 is the default.
+- Still missed (scoped): "How are passwords hashed before they are stored?", "How long is an access token valid by
+  default?" and "Why can a load be re-run for the same day without duplicates?". The answer words ("scrypt", "900",
+  "replace everything loaded") are not in the questions; the re-ranker is the tool for these.
 
 #### Open points
 

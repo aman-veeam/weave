@@ -7,6 +7,7 @@ from functools import cached_property
 from .database import Database
 from .embedding_cache import EmbeddingCache
 from .embeddings import Embedder, load_qwen_embedder
+from .graph_signal import GraphSignal
 from .index_state import IndexStateRepository
 from .ingestor import BranchReport, Ingestor, OnChange
 from .migrations import Migrator
@@ -22,7 +23,7 @@ class KnowledgeService:
     def __init__(self, pg: PostgresSettings, table: VectorTableSettings | None = None,
                  retrieval: RetrievalSettings | None = None, embedder: Embedder | None = None,
                  reranker: Reranker | None = None, use_reranker: bool = True, on_change: OnChange | None = None,
-                 audit=None, count_tokens=None):
+                 audit=None, count_tokens=None, graph: GraphSignal | None = None):
         self._db = Database(pg)
         self._table_settings = table or VectorTableSettings()
         self._retrieval = retrieval or RetrievalSettings()
@@ -32,6 +33,7 @@ class KnowledgeService:
         self._on_change = on_change
         self._audit = audit
         self._count_tokens = count_tokens  # None: the embedder's own (Qwen) tokenizer
+        self._graph = graph  # None: the code graphs of the cells in cells.toml
 
     @property
     def db(self) -> Database:
@@ -68,7 +70,11 @@ class KnowledgeService:
 
     @cached_property
     def retriever(self) -> KnowledgeRetriever:
-        return KnowledgeRetriever(self.table, self.embedder, self.reranker, self._retrieval, self._audit)
+        graph = self._graph
+        if graph is None:
+            from ..cell import cells
+            graph = GraphSignal(cells.all_cells)
+        return KnowledgeRetriever(self.table, self.embedder, self.reranker, self._retrieval, self._audit, graph)
 
     def ingest(self, sources: Sources, only: list[str] | None = None, fetch: bool = True,
                skip: dict[str, set[str]] | None = None) -> list[BranchReport]:
