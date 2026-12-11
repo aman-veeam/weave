@@ -1,0 +1,19 @@
+# Only what the image needs: pyproject.toml, uv.lock, weave/, policy.toml, cells.toml, demo/.
+.git
+.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+logs
+tests
+substrate_demo
+sandbox
+agent_test.py
+New Text Document.txt
+*.db
+*.key
+*.pem
+.env
+weave-data
+graphify-out
+demo/k8s-restore/.pytest_cache

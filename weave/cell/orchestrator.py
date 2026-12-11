@@ -13,6 +13,7 @@ human's decision, set the status, and call start(): the change's thread resumes 
 import getpass
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -45,7 +46,11 @@ class GateError(Exception):
 
 
 def human() -> str:
-    return getpass.getuser()
+    """The person this WEAVE instance acts for: gate approvals, the audit trail and Approved-by trailers name them.
+    WEAVE_USER in a shared deployment (the tenant chart sets it per user; inside a container the OS account is just
+    the image's service user), else the OS account of whoever runs WEAVE locally."""
+    name = re.sub(r"[^\w.@ -]", "", os.environ.get("WEAVE_USER", "")).strip()[:64]
+    return name or getpass.getuser()
 
 
 # ---- persistence helpers -------------------------------------------------------------------------------------

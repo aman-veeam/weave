@@ -1,4 +1,5 @@
-"""WEAVE admin console. Local browser UI. Server-rendered, no JavaScript, bound to 127.0.0.1 only.
+"""WEAVE admin console. Local browser UI. Server-rendered, no JavaScript. Bound to 127.0.0.1
+unless WEAVE_BIND says otherwise (in a container); the Host allowlist applies either way.
 
 Defences: Host allowlist (DNS rebinding), entry token + strict cookie, CSRF token + Origin check on every POST,
 strict CSP, every value HTML-escaped, uploads size-capped and parsed without ever executing anything.
@@ -6,6 +7,7 @@ strict CSP, every value HTML-escaped, uploads size-capped and parsed without eve
 import hashlib
 import hmac
 import html
+import os
 import re
 import secrets
 import time
@@ -20,8 +22,15 @@ from .knowledge import store
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 SECRET = secrets.token_bytes(32)
 ENTRY = secrets.token_urlsafe(24)
+# Browsers keep cookies per host name, not per port: two WEAVE consoles on localhost:18765 and localhost:18766 (two
+# tenants' port-forwards) would overwrite each other's session cookie. A name unique to this process keeps them apart;
+# sessions end with the process anyway, because SECRET does.
+COOKIE = "weave_" + secrets.token_hex(4)
 _entry_used = False  # the login link works once: it ends up in browser history and terminal scrollback
 ALLOWED_HOSTS: set[str] = set()
+# Loopback names on any port: DNS rebinding needs a hostname the attacker controls, and these cannot be rebound. Lets
+# `kubectl port-forward` (or a published container port) use whatever local port is free.
+LOOPBACK = re.compile(r"^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$")
 SLUG = re.compile(r"^[a-z0-9-]{1,80}$")
 e = html.escape
 
@@ -37,6 +46,7 @@ header .brand{color:#fff;text-decoration:none;font-weight:800;font-size:20px;let
 header .brand small{display:block;font-size:10px;font-weight:500;letter-spacing:.06em;opacity:.7}
 header nav{display:flex;gap:4px;flex-wrap:wrap;flex:1}header nav a{color:#dbe1ff;text-decoration:none;padding:7px 12px;border-radius:8px;font-size:14px}
 header nav a:hover{background:rgba(255,255,255,.12);color:#fff}
+header .who{color:#dbe1ff;font-size:13px;white-space:nowrap}header .who b{color:#fff}
 header .you{background:var(--human);color:#fff;padding:7px 14px;border-radius:999px;font-weight:600;font-size:13px;text-decoration:none}
 header .you.none{background:rgba(255,255,255,.14);font-weight:400}
 main{max-width:1240px;margin:0 auto;padding:24px 28px 60px}h2{margin:4px 0 6px;font-size:24px}h3{margin:0 0 12px;font-size:17px}h4{margin:18px 0 8px;font-size:14px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
@@ -131,20 +141,45 @@ def _plain(msg: str, code: int) -> Response:
     return _secure(Response(msg, status_code=code, media_type="text/plain"))
 
 
+def _host_ok(host: str) -> bool:
+    return host in ALLOWED_HOSTS or bool(LOOPBACK.match(host))
+
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
-    if request.headers.get("host", "") not in ALLOWED_HOSTS:
+    global _entry_used
+    if not _host_ok(request.headers.get("host", "")):
         return _plain("Bad host header", 400)
+    # Login is two steps so that only a person can spend the one-time token: opening the link (GET) shows a Sign in
+    # button and changes nothing, so a browser's background preload, a link preview or a scanner cannot use it up;
+    # pressing the button (POST /login) spends it and sets the session cookie.
+    used = ("Bad or already used login link: each link works once. Restart WEAVE for a new one "
+            "(python -m weave web; in Kubernetes: kubectl delete pod weave-0, then read its log).")
     if request.url.path == "/" and request.method == "GET" and "token" in request.query_params:
-        global _entry_used
         if _entry_used or not _eq(request.query_params["token"], ENTRY):
-            return _plain("Bad or already used login link. Restart `python -m weave web` for a new one.", 403)
+            return _plain(used, 403)
+        return _secure(HTMLResponse(
+            '<!doctype html><html><head><meta charset="utf-8"><title>Sign in - WEAVE</title>'
+            '<link rel="stylesheet" href="/static.css"></head><body><main><div class="card">'
+            '<h3>Sign in to WEAVE</h3><p class="muted">This link works once. After you sign in, your session lasts '
+            'one working day.</p><form method="post" action="/login">'
+            f'<input type="hidden" name="token" value="{e(request.query_params["token"])}">'
+            '<button class="primary">Sign in</button></form></div></main></body></html>'))
+    if request.url.path == "/login" and request.method == "POST":
+        site = request.headers.get("sec-fetch-site")
+        if site is not None and site != "same-origin":
+            return _plain("Cross-site request blocked", 403)
+        token = str((await request.form()).get("token", ""))
+        if _entry_used or not _eq(token, ENTRY):
+            return _plain(used, 403)
         _entry_used = True
         r = RedirectResponse("/", 303)
-        r.set_cookie("weave", _mac("session"), httponly=True, samesite="strict", max_age=8 * 3600)  # one working day
+        r.set_cookie(COOKIE, _mac("session"), httponly=True, samesite="strict", max_age=8 * 3600)  # one working day
         return _secure(r)
-    if not _eq(request.cookies.get("weave", ""), _mac("session")):
-        return _plain("Not authorised. Open the URL printed by `python -m weave web`.", 403)
+    if request.url.path == "/static.css" and request.method == "GET":  # no data in it; the sign-in page needs it
+        return await call_next(request)
+    if not _eq(request.cookies.get(COOKIE, ""), _mac("session")):
+        return _plain("Not authorised. Open the one-time login link WEAVE printed when it started (in its log).", 403)
     if request.method == "POST":
         origin = request.headers.get("origin")
         site = request.headers.get("sec-fetch-site")  # set by the browser itself; pages cannot forge it
@@ -153,7 +188,7 @@ async def guard(request: Request, call_next):
         if origin == "null":
             if site != "same-origin":
                 return _plain("Bad origin", 403)
-        elif origin is not None and urlparse(origin).netloc not in ALLOWED_HOSTS:
+        elif origin is not None and not _host_ok(urlparse(origin).netloc):
             return _plain("Bad origin", 403)
     return _secure(await call_next(request))
 
@@ -185,7 +220,8 @@ def _page(title: str, body: str, code: int = 200, refresh: int = 0) -> HTMLRespo
         f'<!doctype html><html><head><meta charset="utf-8">{meta}<title>{e(title)} - WEAVE</title>'
         f'<link rel="stylesheet" href="/static.css"></head><body><header><a class="brand" href="/">WEAVE<small>AI-validated execution</small></a>'
         f'<nav><a href="/">Changes</a><a href="/live">Live agents</a><a href="/audit">Audit trail</a><a href="/policy">Policy</a>'
-        f'<a href="/graph">Code graph</a><a href="/kb">Design docs</a><a href="/rag">RAG</a><a href="/registry">Registry</a></nav>{_you_badge()}</header>'
+        f'<a href="/graph">Code graph</a><a href="/kb">Design docs</a><a href="/rag">RAG</a><a href="/registry">Registry</a></nav>'
+        f'<span class="who">Signed in as <b>{e(orchestrator.human())}</b></span>{_you_badge()}</header>'
         f"<main>{body}</main></body></html>", status_code=code)
 
 
@@ -227,8 +263,24 @@ from .cell import orchestrator  # noqa: E402
 def run(port: int = 8765):
     import uvicorn
     ALLOWED_HOSTS.update({f"127.0.0.1:{port}", f"localhost:{port}"})
-    print(f"\nWEAVE console is running. Open this URL once (it sets your session and then stops working):\n  http://127.0.0.1:{port}/?token={ENTRY}\n")
+    # In a container: WEAVE_BIND=0.0.0.0 so the port can be published or forwarded, and WEAVE_ALLOWED_HOSTS lists the
+    # extra Host headers (host or host:port, comma-separated) the console answers to, such as an ingress hostname.
+    # Binding wider never widens the Host allowlist: any other name still gets 400.
+    extra = [h.strip() for h in os.environ.get("WEAVE_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    ALLOWED_HOSTS.update(extra)
+    ns = os.environ.get("WEAVE_NAMESPACE")
+    if ns and not extra:
+        # In Kubernetes the pod's own port means nothing on the user's machine (and may belong to something else
+        # there), so print the port-forward to run rather than a link that looks ready to click.
+        print(f"\nWEAVE console is running in namespace {ns}. Sign in once through a port-forward:\n"
+              f"  kubectl -n {ns} port-forward svc/weave <local-port>:{port}\n"
+              f"  then open http://localhost:<local-port>/?token={ENTRY} and press Sign in\n"
+              f"(deploy/tenant.ps1 login <user> does all of this.)\n")
+    else:
+        base = f"https://{extra[0]}" if extra else f"http://127.0.0.1:{port}"
+        print(f"\nWEAVE console is running. Open this URL once, then press Sign in (the link then stops working):\n"
+              f"  {base}/?token={ENTRY}\n")
     orchestrator.resume_all()
     orchestrator.watch_knowledge()
     orchestrator.watch_prs()
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    uvicorn.run(app, host=os.environ.get("WEAVE_BIND", "127.0.0.1"), port=port, log_level="warning")

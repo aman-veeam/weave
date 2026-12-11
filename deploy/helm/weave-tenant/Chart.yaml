@@ -1,0 +1,8 @@
+apiVersion: v2
+name: weave-tenant
+description: >-
+  One WEAVE instance for one user, isolated in its own namespace: console and agents, a throwaway pod per check
+  of agent-written code, its own data and audit keys, quota and default-deny network policies.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

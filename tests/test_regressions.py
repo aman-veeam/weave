@@ -1,5 +1,6 @@
 """One test per issue found by the security and correctness reviews, so none of them can come back."""
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -185,9 +186,11 @@ def test_no_host_secrets_or_files():
 
 
 def test_docker_sandbox_contains_hostile_test_code(cell, tmp_path, monkeypatch):
-    import shutil
-    if cell.get("sandbox") != "docker" or not shutil.which("docker"):
+    from conftest import docker_problem
+    if cell.get("sandbox") != "docker":
         pytest.skip("docker sandbox not configured")
+    if docker_problem():
+        pytest.skip("docker sandbox unavailable here: " + docker_problem())
     monkeypatch.setenv("WEAVE_FAKE_SECRET", "sk-ant-should-never-leak-0123456789")
     workspace.git(tmp_path, "init", "-q")
     (tmp_path / "tests").mkdir()
@@ -196,6 +199,80 @@ def test_docker_sandbox_contains_hostile_test_code(cell, tmp_path, monkeypatch):
     assert r["code"] == 0 and "3 passed" in r["output"], r["output"]
     assert not (tmp_path / "pwned.txt").exists()
 
+
+
+# ---- Kubernetes sandbox ----------------------------------------------------------------------------------------------
+
+def test_k8s_sandbox_pod_is_locked_down(cell):
+    pod = workspace._k8s_pod({**cell, "sandbox_runtime_class": "gvisor"}, "weave-sbx-test")
+    spec, box = pod["spec"], pod["spec"]["containers"][0]
+    assert spec["automountServiceAccountToken"] is False and spec["enableServiceLinks"] is False
+    assert spec["securityContext"]["runAsNonRoot"] and spec["securityContext"]["runAsUser"] == 10001
+    assert spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    assert box["securityContext"] == {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                      "capabilities": {"drop": ["ALL"]}}
+    assert spec["activeDeadlineSeconds"] > config.CHECK_TIMEOUT_S and box["resources"]["limits"]["memory"] == "1Gi"
+    assert spec["runtimeClassName"] == "gvisor" and pod["metadata"]["labels"]["weave.io/role"] == "sandbox"
+    assert not any(v.get("hostPath") or v.get("persistentVolumeClaim") for v in spec["volumes"])  # nothing of WEAVE's
+    assert not any(e["name"].startswith(("ANTHROPIC", "CLAUDE", "WEAVE")) for e in box["env"])
+
+
+def test_k8s_sandbox_fails_closed_without_kubectl(cell, tmp_path, monkeypatch):
+    def no_kubectl(*a, **k):
+        raise FileNotFoundError("kubectl")
+    monkeypatch.setattr(workspace, "_kubectl", no_kubectl)
+    workspace.git(tmp_path, "init", "-q")
+    r = workspace.run_in_cell({**cell, "sandbox": "k8s"}, tmp_path, cell["test_command"])
+    assert r["code"] == -1 and "fail closed" in r["output"] and "kubectl" in r["output"], r
+
+
+def test_k8s_sandbox_contains_hostile_test_code(cell, tmp_path, monkeypatch):
+    """Live: WEAVE_TEST_K8S=1 runs it against kubectl's current context (Rancher Desktop's k3s locally)."""
+    import shutil
+    import subprocess
+    if not os.environ.get("WEAVE_TEST_K8S") or not shutil.which("kubectl"):
+        pytest.skip("set WEAVE_TEST_K8S=1 with a reachable cluster to run the Kubernetes sandbox test")
+    ns = "weave-test-" + uuid.uuid4().hex[:6]
+    deny = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": workspace.K8S_SANDBOX_POLICY},
+            "spec": {"podSelector": {"matchLabels": {"weave.io/role": "sandbox"}}, "policyTypes": ["Ingress", "Egress"]}}
+    subprocess.run(["kubectl", "create", "namespace", ns], check=True, capture_output=True)
+    try:
+        subprocess.run(["kubectl", "-n", ns, "create", "-f", "-"], input=json.dumps(deny).encode(), check=True,
+                       capture_output=True)
+        monkeypatch.setenv("WEAVE_NAMESPACE", ns)
+        monkeypatch.setenv("WEAVE_FAKE_SECRET", "sk-ant-should-never-leak-0123456789")
+        workspace.git(tmp_path, "init", "-q")
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_escape.py").write_text(ESCAPE + K8S_ESCAPE)
+        k8s = {**cell, "sandbox": "k8s"}
+        r = workspace.run_in_cell(k8s, tmp_path, cell["test_command"])
+        assert r["code"] == 0 and "5 passed" in r["output"], r["output"]
+        assert not (tmp_path / "pwned.txt").exists()
+        gone = subprocess.run(["kubectl", "-n", ns, "wait", "--for=delete", "pod", "-l", "weave.io/role=sandbox",
+                               "--timeout=60s"], capture_output=True, text=True)
+        assert gone.returncode == 0, gone.stderr  # the pod is deleted after the run
+
+        subprocess.run(["kubectl", "-n", ns, "delete", "networkpolicy", workspace.K8S_SANDBOX_POLICY], check=True,
+                       capture_output=True)
+        r = workspace.run_in_cell(k8s, tmp_path, cell["test_command"])  # no policy: refuse, never run with network
+        assert r["code"] == -1 and "NetworkPolicy" in r["output"] and "fail closed" in r["output"], r["output"]
+    finally:
+        subprocess.run(["kubectl", "delete", "namespace", ns, "--wait=false"], capture_output=True)
+
+
+K8S_ESCAPE = """
+
+def test_no_kubernetes_credentials():
+    assert not os.path.exists("/var/run/secrets/kubernetes.io/serviceaccount/token")
+
+def test_root_filesystem_is_read_only():
+    try:
+        open("/etc/pwned", "w").write("x")
+        raise AssertionError("root filesystem writable")
+    except OSError:
+        pass
+"""
 
 # ---- round 2 ---------------------------------------------------------------------------------------------------------
 
@@ -239,3 +316,20 @@ def test_odd_report_shapes_do_not_crash_review_or_console(cell):
     cid = _change(cell, "reviewing", plan=json.dumps({"tasks": []}))
     orchestrator.log(cid, "test", "handoff", {"round": 0, "task": "test", "requirements": ["R1"]})
     assert orchestrator.traceability(orchestrator.get(cid), [], Path(cell["repo"]))
+
+
+def test_missing_repo_escalates_with_a_hint_not_an_internal_error(tmp_path):
+    # A cell whose repo was never created (demo-init not run in a fresh container volume) used to fail the change
+    # with a bare "Internal error: FileNotFoundError". It must be a WorkspaceError, which escalates to a human.
+    with pytest.raises(workspace.WorkspaceError, match="demo-init"):
+        codegraph.build({"id": "no-repo", "repo": config.REPOS / "never-created", "base_branch": "main"})
+    with pytest.raises(workspace.WorkspaceError, match="not found") as e:
+        workspace.git(tmp_path / "gone", "status")
+    assert "demo-init" not in str(e.value)  # the hint is only for repos under WEAVE_HOME/repos
+
+
+def test_demo_init_if_missing_keeps_an_existing_repo(cell, capsys):
+    from weave import demo
+    head = workspace.head_sha(cell["repo"])
+    demo.init(if_missing=True)  # must not exit, and must not recreate the repo
+    assert workspace.head_sha(cell["repo"]) == head and "leaving it" in capsys.readouterr().out

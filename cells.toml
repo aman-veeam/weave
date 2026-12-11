@@ -16,7 +16,9 @@ checks = [["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]]
 test_command = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 env = { PYTHONPATH = "src" }       # extra environment for checks and tests (nothing else is inherited)
 # Where agent-written code runs. "docker": throwaway container, no network, only the worktree mounted read-only
-# (build once: docker build -t weave-sandbox:py312 sandbox/). "local": a subprocess as you, NOT isolated.
+# (build once: docker build -t weave-sandbox:py312 sandbox/). "k8s": throwaway pod in WEAVE's namespace, for WEAVE
+# running in a cluster (needs the tenant chart's NetworkPolicy "weave-sandbox-deny-all" and RBAC; optional
+# sandbox_runtime_class = "gvisor" on GKE). "local": a subprocess as you, NOT isolated.
 sandbox = "docker"
 sandbox_image = "weave-sandbox:py312"
 

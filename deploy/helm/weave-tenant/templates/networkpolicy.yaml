@@ -1,0 +1,61 @@
+# Default deny for every pod in the tenant namespace; the policies below open only what WEAVE needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: weave-default-deny
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Sandbox pods run agent-written code: nothing in, nothing out. WEAVE checks this policy exists before every run and
+# fails the check closed without it, so this name must not change (workspace.K8S_SANDBOX_POLICY).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: weave-sandbox-deny-all
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      weave.io/role: sandbox
+  policyTypes: [Ingress, Egress]
+---
+# The console: reachable from the ingress controller's namespace only (never from other tenants); may reach DNS and
+# HTTPS (model API, git) plus the Kubernetes API port, nothing else (not other tenants' consoles).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: weave-console
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weave.consoleSelector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- with .Values.networkPolicy.ingressFromNamespaces }}
+    - from:
+        {{- range . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      ports:
+        - port: {{ $.Values.console.port }}
+          protocol: TCP
+    {{- end }}
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - ports:
+        {{- range .Values.networkPolicy.egressTcpPorts }}
+        - port: {{ . }}
+          protocol: TCP
+        {{- end }}

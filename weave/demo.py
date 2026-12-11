@@ -10,9 +10,12 @@ from .cell import cells, workspace
 from .knowledge import codegraph
 
 
-def init(force: bool = False):
+def init(force: bool = False, if_missing: bool = False):
     src, dst = config.ROOT / "demo" / "k8s-restore", config.REPOS / "k8s-restore"
     if dst.exists():
+        if if_missing and not force:  # a pod's start-up step: the repo survives restarts on the data volume
+            print(f"Demo repo already at {dst}; leaving it as it is.")
+            return
         if not force:
             sys.exit(f"{dst} already exists. Use --force to recreate it (deletes it and its WEAVE worktrees).")
         for wt in config.WORKTREES.glob("*"):

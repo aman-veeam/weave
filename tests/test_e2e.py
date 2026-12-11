@@ -134,7 +134,7 @@ def wait(cid, timeout=90):
     raise AssertionError(f"stuck in {orchestrator.get(cid)['status']}")
 
 
-def test_full_change_through_all_gates(cell, monkeypatch):
+def test_full_change_through_all_gates(cell, sandboxed, monkeypatch):
     fake = FakeModel()
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, fake)
 

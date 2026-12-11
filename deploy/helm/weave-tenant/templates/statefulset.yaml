@@ -1,0 +1,101 @@
+{{- include "weave.requireRestrictedNamespace" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: weave
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+spec:
+  serviceName: weave
+  replicas: {{ if .Values.suspended }}0{{ else }}1{{ end }}
+  selector:
+    matchLabels:
+      {{- include "weave.consoleSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "weave.labels" . | nindent 8 }}
+        weave.io/role: console
+      annotations:
+        checksum/cells: {{ tpl .Values.cells . | sha256sum }}
+    spec:
+      serviceAccountName: weave
+      enableServiceLinks: false
+      securityContext:
+        {{- include "weave.podSecurity" . | nindent 8 }}
+      {{- if .Values.demoRepo }}
+      initContainers:
+        - name: demo-repo
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["demo-init", "--if-missing"]
+          env:
+            {{- include "weave.env" . | nindent 12 }}
+          volumeMounts:
+            {{- include "weave.mounts" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- include "weave.containerSecurity" . | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: weave
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["web", "--port", "{{ .Values.console.port }}"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.console.port }}
+          env:
+            {{- include "weave.env" . | nindent 12 }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.model.secretName }}
+                optional: true
+          volumeMounts:
+            {{- include "weave.mounts" . | nindent 12 }}
+          # The console answers only to known Host headers and needs a session cookie, so probes use TCP.
+          startupProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- include "weave.containerSecurity" . | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: weave-cells
+  # PVCs from these templates outlive the StatefulSet: helm uninstall keeps the tenant's data and audit keys.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "weave.labels" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.storage.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.dataSize }}
+    - metadata:
+        name: keys
+        labels:
+          {{- include "weave.labels" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.storage.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.keysSize }}

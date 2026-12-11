@@ -29,7 +29,13 @@ def client(cell):
         c = TestClient(web.app, follow_redirects=False)
         assert c.get("/").status_code == 403  # no session yet
         assert c.get("/?token=wrong").status_code == 403
-        r = c.get(f"/?token={web.ENTRY}")
+        for _ in range(3):  # opening the link (or a browser preloading it) only shows the Sign in button
+            page = c.get(f"/?token={web.ENTRY}")
+            assert page.status_code == 200 and 'action="/login"' in page.text and "set-cookie" not in page.headers
+        assert c.get("/").status_code == 403  # still no session
+        assert c.post("/login", data={"token": "wrong"}).status_code == 403
+        assert c.post("/login", data={"token": web.ENTRY}, headers={"sec-fetch-site": "cross-site"}).status_code == 403
+        r = c.post("/login", data={"token": web.ENTRY})
         assert r.status_code == 303
         _session.update(c=c, cookie=r.headers["set-cookie"].lower())
     return _session["c"]
@@ -41,13 +47,22 @@ def login(c):
 
 def test_console_rejects_unknown_host_and_reused_login_link(client):
     assert client.get("/", headers={"host": "evil.example:8765"}).status_code == 400
+    for bad in ("localhost.evil.example", "127.0.0.1.nip.io:8765", "localhost:8765@evil.example", "evil.example#localhost"):
+        assert client.get("/", headers={"host": bad}).status_code == 400, bad
+    assert client.get("/", headers={"host": "localhost:18765"}).status_code == 200  # loopback on any port (port-forward)
+    assert TestClient(web.app).get("/", headers={"host": "localhost:18765"}).status_code == 403  # still needs a session
     fresh = TestClient(web.app, follow_redirects=False)
     assert fresh.get(f"/?token={web.ENTRY}").status_code == 403  # already used once
+    assert fresh.post("/login", data={"token": web.ENTRY}).status_code == 403
     assert fresh.get("/").status_code == 403
 
 
 def test_session_cookie_flags_and_security_headers(client):
     cookie = _session["cookie"]
+    assert cookie.startswith(web.COOKIE.lower() + "=") and web.COOKIE != "weave"  # per instance: tenants on one host
+    other = TestClient(web.app)
+    other.cookies.set("weave", cookie.split(";")[0].split("=", 1)[1])  # the right value under the old shared name
+    assert other.get("/").status_code == 403
     assert "httponly" in cookie and "samesite=strict" in cookie
     h = client.get("/").headers
     assert "default-src 'none'" in h["content-security-policy"] and h["x-frame-options"] == "DENY"
@@ -331,3 +346,15 @@ def test_escalation_panel_offers_approve_with_the_open_items(client, tmp_path):
     assert "Nothing has been built yet" in r.text
     for cid in (built, empty):
         db.run("UPDATE changes SET status='rejected' WHERE id=?", (cid,))
+
+
+def test_console_shows_who_is_signed_in(client, monkeypatch):
+    import getpass
+    from weave.cell import orchestrator
+    monkeypatch.setenv("WEAVE_USER", "alice")
+    assert orchestrator.human() == "alice" and "Signed in as <b>alice</b>" in client.get("/").text
+    monkeypatch.setenv("WEAVE_USER", '<img src=x onerror=alert(1)>"bob')  # set by an operator, still never trusted
+    assert orchestrator.human() == "img srcx onerroralert1bob"
+    assert "<img" not in client.get("/").text
+    monkeypatch.delenv("WEAVE_USER")
+    assert orchestrator.human() == getpass.getuser()  # local runs: the OS account, as before

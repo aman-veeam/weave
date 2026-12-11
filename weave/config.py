@@ -23,7 +23,7 @@ OPA_TIMEOUT_S = 2
 KNOWLEDGE = DATA / "knowledge"
 BLOBS = KNOWLEDGE / "blobs"
 VECTORS = KNOWLEDGE / "vectors"
-MODELS = KNOWLEDGE / "models"
+MODELS = Path(os.environ.get("WEAVE_MODELS") or KNOWLEDGE / "models")  # an image bakes them outside WEAVE_HOME
 KB_DB_FILE = KNOWLEDGE / "knowledge.db"
 
 MAX_UPLOAD = 10 * 1024 * 1024

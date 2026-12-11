@@ -1,0 +1,41 @@
+# WEAVE's own identity. It may run throwaway sandbox pods in this namespace and nothing else: no secrets, no other
+# namespaces, no cluster-wide rights. Pod Security "restricted" on the namespace bounds what those pods can be.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: weave
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: weave-sandbox-runner
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]   # kubectl exec: create (SPDY) or get (WebSocket upgrade)
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: [weave-sandbox-deny-all]
+    verbs: [get]           # the runner refuses to start a sandbox until this policy exists
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: weave-sandbox-runner
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: weave-sandbox-runner
+subjects:
+  - kind: ServiceAccount
+    name: weave
+    namespace: {{ .Release.Namespace }}

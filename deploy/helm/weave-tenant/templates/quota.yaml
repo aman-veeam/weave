@@ -1,0 +1,34 @@
+{{- if .Values.quota.enabled }}
+# Caps what one tenant can take from the cluster, sandbox pods included.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: weave-tenant
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+spec:
+  hard:
+    pods: {{ .Values.quota.pods | quote }}
+    requests.cpu: {{ .Values.quota.requestsCpu | quote }}
+    requests.memory: {{ .Values.quota.requestsMemory }}
+    limits.cpu: {{ .Values.quota.limitsCpu | quote }}
+    limits.memory: {{ .Values.quota.limitsMemory }}
+    requests.storage: {{ .Values.quota.storage }}
+    persistentvolumeclaims: {{ .Values.quota.pvcs | quote }}
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+---
+# Defaults for any container that names no resources, so the quota can admit it.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: weave-tenant
+  labels:
+    {{- include "weave.labels" . | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      default: {cpu: 500m, memory: 512Mi}
+      defaultRequest: {cpu: 100m, memory: 128Mi}
+      max: {cpu: "4", memory: 4Gi}
+{{- end }}
