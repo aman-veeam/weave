@@ -194,8 +194,8 @@ def test_budget_and_backend_guards(cell, deep, monkeypatch):
         agents.run_agent(run, agents.TEST.format(header="h"), "t", agents.TEST_SCHEMA, required=("summary",))
     assert not m.calls
 
-    monkeypatch.setattr(config, "BACKEND", "claude-cli")
-    with pytest.raises(gateway.GatewayError, match="WEAVE_BACKEND=anthropic"):
+    monkeypatch.setattr(config, "BACKEND", "no-such-backend")
+    with pytest.raises(gateway.GatewayError, match="has none"):
         agents.run_agent(agents.Run(orchestrator.get(cid), cell, "test", "R1-test", Path(cell["repo"])),
                          agents.TEST.format(header="h"), "t", agents.TEST_SCHEMA, required=("summary",))
 
@@ -227,3 +227,11 @@ def test_glob_matching():
     g = deep_agent.glob_match
     assert g("a/b/c.py", "**/*.py") and g("c.py", "**/*.py") and g("a/c.py", "a/*.py")
     assert not g("a/b/c.py", "a/*.py") and not g("c.txt", "*.py")
+
+
+def test_report_paths_are_repository_paths():
+    rep = reports.dump(reports.ReviewReport(verdict="approve", findings=[
+        {"id": "F1", "severity": "minor", "file": "/src/restore/k8s/pvc.py", "line": 3, "comment": "c"}]))
+    assert rep["findings"][0]["file"] == "src/restore/k8s/pvc.py"
+    plan = reports.PlanReport(tasks=[{"id": "T1", "agent": "development", "title": "t", "files": ["/src/a.py"]}])
+    assert plan.tasks[0].files == ["src/a.py"]

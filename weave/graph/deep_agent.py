@@ -1,6 +1,7 @@
 """Deep Agents runtime for one agent task (WEAVE_AGENT_RUNTIME=deep): the same job as agent_graph.py, on a
-Deep Agents loop with native tool calls, context summarization, a read-only research sub-agent, and a typed
-(Pydantic) report.
+Deep Agents loop with tool calls, context summarization, a read-only research sub-agent, and a typed (Pydantic)
+report. Tool calls are native with WEAVE_BACKEND=anthropic; with claude-cli (no API key, the developer's Claude Code
+login) the gateway carries them as JSON in the text (gateway._claude_cli_tools).
 
 Governance is the same as in the classic loop, and nothing in the Deep Agents stack can go around it:
 - Model calls: the agent's chat model is GatewayChatModel, so every model call (the agent's, its sub-agent's and
@@ -435,8 +436,8 @@ _live_lock = threading.Lock()
 def run(run: agents.Run, role_prompt: str, task: str, report_schema: str, required=(), tier="default") -> dict:
     """Run one agent task to completion on a Deep Agents loop. Returns the validated report (the handoff record)."""
     if config.BACKEND not in gateway.TOOL_BACKENDS:
-        raise gateway.GatewayError(f"WEAVE_AGENT_RUNTIME=deep needs native tool calling (WEAVE_BACKEND=anthropic); "
-                                   f"the {config.BACKEND} backend runs with tools turned off")
+        raise gateway.GatewayError(f"WEAVE_AGENT_RUNTIME=deep needs tool calling; the {config.BACKEND} backend has "
+                                   "none (use WEAVE_BACKEND=anthropic or claude-cli)")
     ch, tid, saver = run.change, thread_id(run), checkpoints.saver()
     report_model = agents.REPORTS.get(report_schema) or reports.generic(tuple(required))
     app = build(run, role_prompt, report_schema, report_model, tier)

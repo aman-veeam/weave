@@ -7,9 +7,13 @@ keys are kept, list and text fields default to empty. The enums the change graph
 severities, task agents) are strict, because a misspelled verdict would silently change the routing.
 """
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, create_model
+
+# Repository-relative path. Deep Agents' file tools show paths as "/src/app.py"; the change graph compares report
+# paths with git paths ("src/app.py"), so the leading "/" is dropped here.
+RepoPath = Annotated[str, AfterValidator(lambda p: p.lstrip("/"))]
 
 
 class Report(BaseModel):
@@ -36,7 +40,7 @@ class DevelopmentReport(Report):
     alternatives_rejected: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     known_gaps: list[str] = Field(default_factory=list)
-    files: list[str] = Field(default_factory=list, description="files you changed")
+    files: list[RepoPath] = Field(default_factory=list, description="files you changed")
     confidence: dict[str, float] = Field(default_factory=dict, description='{"R1": 0.0-1.0}')
     responses: list[FindingResponse] = Field(default_factory=list, description="one per finding you were given")
 
@@ -46,7 +50,7 @@ class DevelopmentReport(Report):
 class TestCase(_Item):
     __test__ = False  # not a pytest class
     name: str
-    file: str = ""
+    file: RepoPath = ""
     requirement: str = Field(default="", description="requirement id, e.g. R1")
     criterion: str = ""
 
@@ -65,7 +69,7 @@ class TestReport(Report):
 class ReviewFinding(_Item):
     id: str = Field(description="F1, F2, ...")
     severity: Literal["blocker", "major", "minor", "nit"]
-    file: str = ""
+    file: RepoPath = ""
     line: int | None = None
     comment: str
     suggestion: str = ""
@@ -101,7 +105,7 @@ class SecurityFinding(_Item):
     id: str = Field(description="S1, S2, ...")
     severity: Literal["critical", "high", "medium", "low"]
     cwe: str = ""
-    file: str = ""
+    file: RepoPath = ""
     line: int | None = None
     comment: str
     suggestion: str = ""
@@ -121,7 +125,7 @@ class PlanTask(_Item):
     agent: Literal["development", "test"]
     title: str
     requirements: list[str] = Field(default_factory=list)
-    files: list[str] = Field(default_factory=list)
+    files: list[RepoPath] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
 
 
