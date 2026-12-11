@@ -4,7 +4,7 @@ import re
 import time
 from pathlib import Path
 
-from fastapi import File, Form, HTTPException, UploadFile
+from fastapi import File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -231,12 +231,82 @@ def _plan_html(ch) -> str:
         warn += f'<div class="banner bad">Requirements with no task: {e(", ".join(p["uncovered"]))}</div>'
     if p.get("out_of_scope_files"):
         warn += f'<div class="banner warn">Planned files outside the agent write scope (writes will be denied): {e(", ".join(p["out_of_scope_files"]))}</div>'
+    if p.get("edited_by"):
+        warn += f'<p class="small">Edited at G2 by {e(p["edited_by"])}, after the Planner drafted it.</p>'
     level = {a: policy.effective_level(a, ch, cells.get(ch["cell"])) for a in ("development", "test", "review", "validator", "security")}
     return (f'{warn}<table><tr><th>Task</th><th>Agent</th><th>Title</th><th>Files</th><th>Reqs</th><th>After</th></tr>{rows}</table>'
             f'<h4>Interface contracts</h4><ul>{cons or "<li class=muted>none</li>"}</ul>'
             f'<h4>Design notes</h4><p>{e(str(p.get("design_notes", "")))}</p>'
             f'<h4>Risks</h4><ul>{"".join(f"<li>{e(str(r))}</li>" for r in p.get("risks", []))}</ul>'
             f'<p class="small">Autonomy per agent for this change: {e(", ".join(f"{a} L{l}" for a, l in level.items()))}</p>')
+
+
+def _plan_form(ch) -> str:
+    """G2: edit the plan in place. Plain form fields, one block per task and per contract, plus one empty block of each
+    to add one; no JavaScript (the console's CSP allows none). Every value is escaped."""
+    p, cid = ch["plan"], ch["id"]
+    tasks = [*p.get("tasks", []), {"id": "", "agent": "development", "title": "", "files": [], "requirements": [],
+                                   "depends_on": []}]
+    contracts = [*p.get("contracts", []), {"name": "", "signature": "", "semantics": ""}]
+    blocks = []
+    for i, t in enumerate(tasks):
+        new = not t["id"]
+        agent = "".join(f'<option value="{a}"{" selected" if t["agent"] == a else ""}>{a}</option>'
+                        for a in ("development", "test"))
+        blocks.append(
+            f'<fieldset><legend>{"New task (leave the title empty to skip)" if new else "Task " + e(t["id"])}</legend>'
+            f'<input type="hidden" name="t{i}_id" value="{e(t["id"])}">'
+            f'<p><label>Title <input name="t{i}_title" maxlength="300" value="{e(str(t.get("title", "")))}"></label> '
+            f'<label>Agent <select name="t{i}_agent">{agent}</select></label></p>'
+            f'<p><label>Files, one per line<br><textarea name="t{i}_files" rows="3">{e(chr(10).join(t.get("files", [])))}</textarea></label></p>'
+            f'<p><label>Requirements <input name="t{i}_reqs" value="{e(", ".join(t.get("requirements", [])))}" placeholder="R1, R2"></label> '
+            f'<label>After tasks <input name="t{i}_after" value="{e(", ".join(map(str, t.get("depends_on", []))))}" placeholder="T1"></label>'
+            + ("" if new else f' <label><input type="checkbox" name="t{i}_delete" value="1"> delete this task</label>')
+            + "</p></fieldset>")
+    for i, c in enumerate(contracts):
+        new = not (c.get("name") or c.get("signature"))
+        blocks.append(
+            f'<fieldset><legend>{"New contract (leave it empty to skip)" if new else "Contract " + e(str(c.get("name")))}</legend>'
+            f'<p><label>Name <input name="c{i}_name" maxlength="200" value="{e(str(c.get("name", "")))}"></label></p>'
+            f'<p><label>Signature <input name="c{i}_signature" value="{e(str(c.get("signature", "")))}"></label></p>'
+            f'<p><label>Semantics<br><textarea name="c{i}_semantics" rows="2">{e(str(c.get("semantics", "")))}</textarea></label>'
+            + ("" if new else f' <label><input type="checkbox" name="c{i}_delete" value="1"> delete this contract</label>')
+            + "</p></fieldset>")
+    blocks.append(f'<p><label>Design notes<br><textarea name="design_notes" rows="3">{e(str(p.get("design_notes", "")))}</textarea></label></p>'
+                  f'<p><label>Risks, one per line<br><textarea name="risks" rows="2">{e(chr(10).join(map(str, p.get("risks", []))))}</textarea></label></p>'
+                  f'<input type="hidden" name="n_tasks" value="{len(tasks)}"><input type="hidden" name="n_contracts" value="{len(contracts)}">')
+    return ('<details><summary><b>Or edit the plan yourself</b> <span class="muted">(saved as your edit, checked like any '
+            'plan; you still approve it above)</span></summary>' + _post(f"/change/{cid}/g2/edit", "Save my edits", "", "".join(blocks))
+            + "</details>")
+
+
+def _plan_from_form(form) -> dict:
+    """The form fields of _plan_form back into a raw plan; orchestrator.edit_plan validates it."""
+    def lines(v): return [x.strip() for x in str(v or "").splitlines() if x.strip()]
+    def items(v): return [x.strip() for x in str(v or "").split(",") if x.strip()]
+    def count(k): return min(int(form.get(k) or 0), 60) if str(form.get(k) or "0").isdigit() else 0
+    tasks, contracts = [], []
+    for i in range(count("n_tasks")):
+        title = str(form.get(f"t{i}_title") or "").strip()
+        if form.get(f"t{i}_delete") or (not form.get(f"t{i}_id") and not title):
+            continue
+        tasks.append({"id": str(form.get(f"t{i}_id") or ""), "agent": form.get(f"t{i}_agent"), "title": title,
+                      "files": lines(form.get(f"t{i}_files")), "requirements": items(form.get(f"t{i}_reqs")),
+                      "depends_on": items(form.get(f"t{i}_after"))})
+    used = {t["id"] for t in tasks}
+    n = 1
+    for t in tasks:
+        if not t["id"]:  # a new task gets the next free id
+            while f"T{n}" in used:
+                n += 1
+            t["id"] = f"T{n}"
+            used.add(t["id"])
+    for i in range(count("n_contracts")):
+        c = {k: str(form.get(f"c{i}_{k}") or "").strip() for k in ("name", "signature", "semantics")}
+        if not form.get(f"c{i}_delete") and (c["name"] or c["signature"]):
+            contracts.append(c)
+    return {"tasks": tasks, "contracts": contracts, "design_notes": str(form.get("design_notes") or ""),
+            "risks": lines(form.get("risks"))}
 
 
 def _diff_html(diff: str) -> str:
@@ -365,7 +435,7 @@ def change_page(cid: str):
                 + _post(f"/change/{cid}/g2/approve", "Approve plan", "primary", comment)
                 + "<h4>Or send it back</h4>" + _post(f"/change/{cid}/g2/reject", "Re-plan", "",
                                                      '<textarea name="comment" required placeholder="What should change in the plan?"></textarea>')
-                + "</div>")
+                + _plan_form(ch) + "</div>")
     elif st == "await_g3" or (st == "escalated" and ch["worktree"]):
         on_github = bool(cells.all_cells().get(ch["cell"], {}).get("url"))  # only an escalation can be here on a GitHub cell
         verb = "Approve and open GitHub PR" if on_github else "Approve and merge"
@@ -472,6 +542,12 @@ def g2_approve(cid: str, csrf: str = Form(...), comment: str = Form("")):
 @app.post("/change/{cid}/g2/reject")
 def g2_reject(cid: str, csrf: str = Form(...), comment: str = Form(...)):
     return _act(cid, csrf, orchestrator.reject_g2, cid, comment)
+
+
+@app.post("/change/{cid}/g2/edit")
+async def g2_edit(cid: str, request: Request):
+    form = await request.form()
+    return await run_in_threadpool(_act, cid, str(form.get("csrf") or ""), orchestrator.edit_plan, cid, _plan_from_form(form))
 
 
 @app.post("/change/{cid}/g3/approve")

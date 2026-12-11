@@ -174,24 +174,82 @@ def _query(ch, *extra) -> str:
     return " ".join(p for p in parts if p)[:2000]
 
 
-def _plan(ch, feedback: str = ""):
+PLAN_KEYS = ("tasks", "contracts", "design_notes", "risks")
+
+
+def _plan(ch, previous: dict | None = None):
+    """Draft the plan, or revise `previous` after the engineer sent it back at G2. A revision sees the plan it is
+    correcting and every piece of feedback so far, oldest first, so a small correction stays small and an earlier
+    correction is not lost when the plan is sent back again."""
     cell = cells.get(ch["cell"])
     wt = cell["repo"]  # the planner reads the base checkout; it holds no write tools
     prompt = agents.PLAN.format(header=agents.header(cell, ch), dev_scope=", ".join(cell["scope"].get("development", [])),
                                 test_scope=", ".join(cell["scope"].get("test", [])))
-    task = _cis_text(ch) + (f"\n\nThe engineer rejected the previous plan with this feedback:\n{feedback}" if feedback else "")
+    history = list((previous or {}).get("feedback_history", []))
+    task = _cis_text(ch)
+    if previous and previous.get("tasks"):
+        task += ("\n\nREVISE THIS PLAN. The engineer sent it back at G2. Change only what the feedback asks for; keep "
+                 "every other task, task id, file and contract exactly as it is.\n"
+                 + agents.wrap("previous plan", json.dumps({k: previous.get(k) for k in PLAN_KEYS}, indent=1)))
+    if history:
+        task += "\n\nENGINEER FEEDBACK ON THIS PLAN, oldest first (all of it still applies):\n" + "\n".join(
+            f"{i}. {f}" for i, f in enumerate(history, 1))
     tier = policy.risk_profile(ch["risk"]).get("plan_tier", "default")
     plan = agents.run_agent(agents.Run(ch, cell, "planner", "plan", wt), prompt, task, agents.PLAN_SCHEMA,
                             required=("tasks",), tier=tier, context_query=_query(ch))
-    plan = schema.plan(plan)
-    tasks = plan["tasks"]
-    covered = {r for t in tasks for r in t.get("requirements", [])}
-    plan["uncovered"] = [r["id"] for r in ch["cis"]["requirements"] if r["id"] not in covered]
-    plan["out_of_scope_files"] = [f for t in tasks for f in t.get("files", [])
-                                  if not policy.matches(policy.clean_path(f) or "", cell["scope"].get(t["agent"], []))]
+    plan = _checked(ch, cell, schema.plan(plan))
+    plan["feedback_history"] = history
     update(ch["id"], plan=plan)
-    log(ch["id"], "planner", "plan", {"tasks": len(tasks), "uncovered": plan["uncovered"]})
+    log(ch["id"], "planner", "plan", {"tasks": len(plan["tasks"]), "uncovered": plan["uncovered"],
+                                      "revision": len(history)})
     return plan
+
+
+def _checked(ch, cell, plan: dict) -> dict:
+    """The deterministic checks every plan gets, the Planner's or a human's: requirements no task covers, and planned
+    files outside the agent's write scope (the policy engine would deny those writes)."""
+    covered = {r for t in plan["tasks"] for r in t.get("requirements", [])}
+    plan["uncovered"] = [r["id"] for r in ch["cis"]["requirements"] if r["id"] not in covered]
+    plan["out_of_scope_files"] = [f for t in plan["tasks"] for f in t.get("files", [])
+                                  if not policy.matches(policy.clean_path(f) or "", cell["scope"].get(t["agent"], []))]
+    return plan
+
+
+@_serial
+def edit_plan(cid: str, raw: dict):
+    """The engineer edits the plan at G2 instead of describing the change in words. The edit gets the same shape
+    rules and checks as a Planner plan, is recorded as the engineer's, and still waits for G2 approval, so the
+    approved plan is always one a human saw whole. A later send-back revises the edited plan."""
+    ch = get(cid)
+    if not ch or ch["status"] != "await_g2":
+        raise GateError("This change is not waiting for G2")
+    new = schema.plan(raw)
+    if not new["tasks"]:
+        raise GateError("A plan needs at least one task")
+    ids = [t["id"] for t in new["tasks"]]
+    if len(set(ids)) != len(ids):
+        raise GateError("Task ids must be unique")
+    known = {r["id"] for r in ch["cis"]["requirements"]}
+    for t in new["tasks"]:
+        if not t["title"]:
+            raise GateError(f"Task {t['id']} needs a title")
+        bad = [f for f in t["files"] if policy.clean_path(f) in (None, ".")]
+        if bad:
+            raise GateError(f"Task {t['id']}: not a repository file path: {', '.join(bad)}")
+        if unknown := [r for r in t["requirements"] if r not in known]:
+            raise GateError(f"Task {t['id']}: unknown requirement {', '.join(unknown)} (the signed CIS has "
+                            f"{', '.join(sorted(known))})")
+        if missing := [d for d in t["depends_on"] if d not in ids or d == t["id"]]:
+            raise GateError(f"Task {t['id']}: depends on {', '.join(missing)}, which is not another task in the plan")
+    old = ch["plan"]
+    plan = {**old, **_checked(ch, cells.get(ch["cell"]), new), "edited_by": human()}
+    update(cid, plan=plan)
+    changed = {k: old.get(k) != plan.get(k) for k in ("tasks", "contracts", "design_notes", "risks")}
+    log(cid, human(), "plan", {"tasks": len(plan["tasks"]), "uncovered": plan["uncovered"], "edited": True,
+                               "changed": [k for k, v in changed.items() if v]})
+    audit.record(human(), "plan.edited", cid, tasks_before=len(old.get("tasks", [])), tasks_after=len(plan["tasks"]),
+                 contracts_before=len(old.get("contracts", [])), contracts_after=len(plan["contracts"]),
+                 changed=[k for k, v in changed.items() if v], uncovered=plan["uncovered"])
 
 
 def _feedback(ch) -> str:
@@ -317,8 +375,11 @@ def reject_g2(cid: str, comment: str):
     ch = get(cid)
     if not ch or ch["status"] != "await_g2":
         raise GateError("This change is not waiting for G2")
+    if not comment.strip():
+        raise GateError("Say what to change in the plan")
     _gate(cid, "G2", "rejected", comment, {})
-    update(cid, plan={"feedback": comment.strip()[:3000]})
+    plan = ch["plan"]  # kept: the planner revises it instead of starting over
+    update(cid, plan={**plan, "feedback_history": [*plan.get("feedback_history", []), comment.strip()[:3000]]})
     set_status(cid, "planning", "Plan rejected: re-planning with the reviewer's feedback", human())
     start(cid)
 

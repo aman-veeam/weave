@@ -107,6 +107,7 @@ table.grid{width:auto;margin:8px 0}.grid td,.grid th{border:1px solid var(--line
 .fl-key-rag{width:auto;padding:0 5px;height:auto;font-size:10px;font-weight:700;color:#fff;background:#0e7490;border-color:#0e7490}
 .fl-rag rect{fill:#0e7490;stroke:#fff;stroke-width:1.2}.fl-rag text{font-size:8.5px;font-weight:700;fill:#fff;letter-spacing:.4px}
 .fl-skip .fl-rag{opacity:.6}
+fieldset{border:1px solid var(--line);border-radius:10px;padding:8px 14px;margin:10px 0}legend{font-weight:600;padding:0 6px}
 """
 
 

@@ -95,7 +95,7 @@ def fast_plan(state: ChangeState):
 
 def plan_node(state: ChangeState):
     ch = _load(state)
-    o._plan(ch, ch["plan"].get("feedback", "") if ch["plan"] else "")
+    o._plan(ch, ch["plan"] or None)
     o.set_status(ch["id"], "await_g2", "Waiting for the plan review (G2)")
     return {}
 
