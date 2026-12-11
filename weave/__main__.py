@@ -18,6 +18,8 @@ def main():
     cc = sub.add_parser("cells-clone", help="clone the cells that have a url (RW-AMER-PROD-TEST repos) and build their graphs")
     cc.add_argument("--force", action="store_true", help="delete and re-clone existing ones")
     sub.add_parser("mcp", help="start the read-only knowledge MCP server (stdio) for Claude")
+    sub.add_parser("agents", help="print the agent cards (policy.toml, cells.toml and the role prompts)")
+    sub.add_parser("opa-sync", help="push policy.toml to the OPA policy server and print its status")
     sub.add_parser("verify", help="check the audit hash chain and every design doc history")
     g = sub.add_parser("graph", help="rebuild the code graph for a cell")
     g.add_argument("cell")
@@ -113,6 +115,12 @@ def main():
     elif a.cmd == "mcp":
         from .mcp_server import serve
         serve()
+    elif a.cmd == "agents":
+        from .control import registry
+        print("\n\n".join(registry.as_text(c) for c in registry.cards()))
+    elif a.cmd == "opa-sync":
+        from .control import opa
+        print(opa.status())
     elif a.cmd == "verify":
         from .control import audit
         from .knowledge import store

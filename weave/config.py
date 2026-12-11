@@ -11,6 +11,13 @@ REPOS = DATA / "repos"               # demo repos created by `python -m weave de
 KEYS = Path(os.environ.get("WEAVE_KEYS") or (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "weave-keys"))
 POLICY_FILE = Path(os.environ.get("WEAVE_POLICY") or ROOT / "policy.toml")
 CELLS_FILE = Path(os.environ.get("WEAVE_CELLS") or ROOT / "cells.toml")
+# Policy engine: "python" (weave/control/policy.py, default, works offline) or "opa" (production: policy/weave.rego on the
+# OPA server from docker-compose.yml; if OPA is unreachable every tool call is denied). Both read policy.toml.
+POLICY_ENGINE = os.environ.get("WEAVE_POLICY_ENGINE", "python").strip().lower()
+if POLICY_ENGINE not in ("python", "opa"):
+    raise ValueError(f"WEAVE_POLICY_ENGINE must be 'python' or 'opa', not {POLICY_ENGINE!r}")
+OPA_URL = os.environ.get("WEAVE_OPA_URL", "http://127.0.0.1:8181")
+OPA_TIMEOUT_S = 2
 
 # Knowledge service (design-doc RAG, formerly AIfluence)
 KNOWLEDGE = DATA / "knowledge"

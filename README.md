@@ -99,7 +99,7 @@ Agents can only *stop* at a gate. Only a human, clicking in the console, can pas
 | Gate | You decide | Agents cannot |
 |---|---|---|
 | G1 sign the spec | Sign the CIS (freezes scope), lower the autonomy ceiling, or answer questions and redraft | start planning or building |
-| G2 approve the plan | Approve the task DAG and contracts, or send it back with feedback | write code |
+| G2 approve the plan | Approve the task DAG and contracts, or send it back with feedback (the Planner revises that plan, keeping all earlier feedback), or edit the tasks and contracts yourself | write code |
 | G3 approve the PR | For repos on GitHub, G3 is the GitHub PR review: WEAVE opens the PR when the checks and reviewers pass, and approving and merging happen there (a review asking for changes starts a new round). For cells without a `url`: approve and merge in the console, or request changes | merge |
 | Escalation | Retry, request changes, or reject when agents stop (3 failed rounds, budget, errors) | continue on their own |
 | Any time | Pause, kill, retry one change; global kill switch | override any of these |
@@ -178,13 +178,15 @@ and `/trace/<id>` for the exact system prompt, messages and completion.
 
 ## What is simplified for the hackathon (and the production swap)
 
-- OPA/Rego -> Python rules over `policy.toml` (same shape: rule ids, deny by default).
+- OPA/Rego: built as the production policy engine (`WEAVE_POLICY_ENGINE=opa`); the Python rules over `policy.toml`
+  stay the default so laptops without Docker work. A parity test keeps them identical.
 - Temporal -> persisted state machine in SQLite. Steps resume after a restart.
 - NATS JetStream -> SQLite `events` table with in-process listeners. A2A between cells is not built (one cell).
 - tree-sitter + language servers -> Python `ast` plus regex declarations for Go/TS/JS/Vue.
 - pgvector/Postgres, Neo4j -> SQLite + LlamaIndex local store.
 - Not built yet: mutation
-  testing, Knowledge Curator / self-learning loop, Jira/Confluence connectors (paste the text instead), SSO.
+  testing, Knowledge Curator / self-learning loop, Jira/Confluence connectors (paste the text instead), and the
+  parts that need IT-owned infrastructure: OIDC/SSO, Vault and WORM audit storage (PLAN.md section 10).
 
 ## Hardening (from independent security and correctness reviews)
 
@@ -206,6 +208,17 @@ and `/trace/<id>` for the exact system prompt, messages and completion.
   A retry keeps the reason it stopped.
 - **Console:** single-use login link, host allowlist, CSRF on every POST, a strict CSP with no JavaScript, and
   every value escaped. Design-doc approvals and quarantines are audited.
+
+## Policy engine, agent registry and replay
+
+- **OPA (production setting):** `docker compose up -d opa` starts the OPA server (127.0.0.1:8181, `policy/` mounted
+  read-only), `python -m weave opa-sync` pushes `policy.toml` to it and prints its status, and
+  `WEAVE_POLICY_ENGINE=opa` makes it decide every tool call. If OPA is down every call is denied (`opa.unavailable`).
+  The default is `python`, which decides identically (`tests/test_opa_parity.py` checks it; it skips without OPA).
+- **Agent registry:** `/registry` (and `/api/agents`, `python -m weave agents`) show one card per agent: level, tools,
+  model tier, write scope per cell and a version that changes with its prompt or the policy version.
+- **Replay:** on `/trace/<id>` the Replay button re-sends a stored model call, optionally on another model tier, and
+  shows both answers with a line diff. It goes through the gateway (budget, kill switch, audit) and never runs tools.
 
 ## Known risks
 

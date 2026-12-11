@@ -184,7 +184,7 @@ def _page(title: str, body: str, code: int = 200, refresh: int = 0) -> HTMLRespo
         f'<!doctype html><html><head><meta charset="utf-8">{meta}<title>{e(title)} - WEAVE</title>'
         f'<link rel="stylesheet" href="/static.css"></head><body><header><a class="brand" href="/">WEAVE<small>AI-validated execution</small></a>'
         f'<nav><a href="/">Changes</a><a href="/live">Live agents</a><a href="/audit">Audit trail</a><a href="/policy">Policy</a>'
-        f'<a href="/graph">Code graph</a><a href="/kb">Design docs</a><a href="/rag">RAG</a></nav>{_you_badge()}</header>'
+        f'<a href="/graph">Code graph</a><a href="/kb">Design docs</a><a href="/rag">RAG</a><a href="/registry">Registry</a></nav>{_you_badge()}</header>'
         f"<main>{body}</main></body></html>", status_code=code)
 
 
@@ -219,7 +219,7 @@ def _valid_commit(doc_id: str, h: str) -> dict:
     return c
 
 
-from . import console, flow_pages, kb_pages, live_pages, rag_pages  # noqa: E402,F401  (registers the page routes)
+from . import console, flow_pages, kb_pages, live_pages, rag_pages, registry_pages  # noqa: E402,F401  (registers the page routes)
 from .cell import orchestrator  # noqa: E402
 
 

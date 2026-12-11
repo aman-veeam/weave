@@ -109,7 +109,7 @@ def dispatch(run: Run, tool: str, args: dict) -> str:
             else:
                 _leases[(ch["id"], p)] = run.task_id
     audit.record(run.agent, "tool.call" if dec.allowed else "policy.deny", ch["id"], tool=tool, args=_audit_args(tool, args),
-                 rule=dec.rule, reason=dec.reason, task=run.task_id, run=run.id,
+                 rule=dec.rule, reason=dec.reason, engine=dec.engine, task=run.task_id, run=run.id,
                  decision_log_version=decisions.version(ch["id"]))
     if not dec.allowed:
         return f"DENIED by policy rule {dec.rule}: {dec.reason}"
