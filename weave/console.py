@@ -113,7 +113,7 @@ def dashboard():
             f'<p><input type="file" name="file" accept=".md,.docx,.pdf,.txt"> <span class="muted">.md, .docx, .pdf or .txt, '
             f'or paste the spec below</span></p><p><textarea name="text" placeholder="Paste a spec, or a Jira/Confluence export"></textarea></p>'
             f'<p><label>Title <input type="text" name="title" maxlength="120" placeholder="optional"></label></p>'
-            f'<p><label>Cell <select name="cell"><option value="">auto (match the workload named in the spec)</option>{opts}</select></label> '
+            f'<p><label>Cell <select name="cell"><option value="">auto (intent qualifier; asks you if unsure)</option>{opts}</select></label> '
             f'<button class="primary">Submit to Spec Analyst</button></p></form></div>')
     admin = (f'<div class="card"><h3>Control plane</h3><table class="kv"><tr><td>Model backend</td><td>{e(config.BACKEND)} '
              f'<span class="muted">(tiers: {e(", ".join(f"{k}={v}" for k, v in config.MODEL_TIERS.items()))})</span></td></tr>'
@@ -166,6 +166,19 @@ def _steps(ch) -> str:
     return f'<div class="steps">{"".join(out)}</div>'
 
 
+def _intent_html(i) -> str:
+    """The intent qualifier's pick and its evidence (cis["intent"], written by cell/intent.py). Every value is escaped."""
+    if not isinstance(i, dict) or not i.get("cell"):
+        return '<span class="muted">not recorded</span>'
+    rows = "".join(f'<br><span class="muted">{e(str(c))}: {e(str(s.get("total")))} (profile {e(str(s.get("profile")))}, '
+                   f'history {e(str(s.get("history")))}, name match {e(str(s.get("analyst")))})</span>'
+                   for c, s in (i.get("scores") or {}).items() if isinstance(s, dict))
+    return (f'{e(str(i["cell"]))} · {e(str(i.get("method")))}'
+            + (f' · margin {e(str(i["margin"]))}, confidence {e(str(i.get("confidence")))}' if i.get("margin") is not None else "")
+            + f' · early risk hint {_badge(str(i.get("risk_hint")), "bad" if i.get("risk_hint") == "high" else "")} '
+            f'<span class="muted">{e("; ".join(map(str, i.get("risk_hint_why") or [])))}</span>{rows}')
+
+
 def _cis_html(ch) -> str:
     c, s = ch["cis"], ch["cis"].get("sentences", {})
     if not c.get("requirements"):
@@ -186,6 +199,7 @@ def _cis_html(ch) -> str:
     return (f'{warn}<table class="kv"><tr><td>Feature</td><td>{e(str(c.get("feature")))}</td></tr>'
             f'<tr><td>Workload / platform</td><td>{e(str(c.get("workload")))} / {e(str(c.get("platform")))}</td></tr>'
             f'<tr><td>Change type</td><td>{e(str(c.get("change_type")))}</td></tr>'
+            f'<tr><td>Cell (intent)</td><td>{_intent_html(c.get("intent"))}</td></tr>'
             f'<tr><td>Risk class</td><td>{_badge(ch["risk"], "bad" if ch["risk"] in ("high", "critical") else "warn")} '
             f'{e("; ".join(c.get("risk_reasons", [])))}</td></tr>'
             f'<tr><td>Autonomy ceiling</td><td>L{ch["ceiling"]} · budget {_money(ch["budget"])}</td></tr>'

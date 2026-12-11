@@ -159,6 +159,18 @@ also check that findings point at real files and lines (ungrounded ones are mark
 reports stay in scope, and a router starts on the cheapest tier (`[router]` in `policy.toml`) and escalates to a
 stronger model on repeated schema failure, refusal or low confidence.
 
+**Semantic cache** (`weave/control/semantic_cache.py`, `[gateway.cache]` in `policy.toml`). The two single-shot
+agents (Spec Analyst extraction, Broadcast judge) reuse a stored reply for an identical prompt, or a near-identical
+one (cosine >= 0.95) that has exactly the same numbers and identifiers. Same agent, model and system prompt only.
+A hit costs nothing and is audited with `cache_hit`; agent tool loops are never cached. It needs the local
+Postgres (`docker compose up -d`) and models and otherwise switches itself off. Empty it with
+`python -m weave cache-clear`.
+
+**Intent qualifier** (`weave/cell/intent.py`, `[intent]` in `policy.toml`). When you leave the cell on "auto", the
+cell is scored from its profile (`cells.toml`, its repo), the nearest signed past changes and the Spec Analyst's
+guess. The scores, the confidence and an early risk hint appear in the G1 view. Too close to call: you choose the
+cell. Without the knowledge stack it falls back to name matching. The risk class is still decided from the code graph.
+
 **Audit and review.** `/audit` shows the hash-chained log and verifies the whole chain on every load; `python -m
 weave verify` does the same from the CLI. Per change: the run ledger (handoffs, reviews, checks, gates), the diff,
 "Who wrote which file" (each write linked to its agent run), each run's timeline at `/run/<id>` with trace links,
@@ -171,7 +183,7 @@ and `/trace/<id>` for the exact system prompt, messages and completion.
 - NATS JetStream -> SQLite `events` table with in-process listeners. A2A between cells is not built (one cell).
 - tree-sitter + language servers -> Python `ast` plus regex declarations for Go/TS/JS/Vue.
 - pgvector/Postgres, Neo4j -> SQLite + LlamaIndex local store.
-- Not built yet: semantic cache, mutation
+- Not built yet: mutation
   testing, Knowledge Curator / self-learning loop, Jira/Confluence connectors (paste the text instead), SSO.
 
 ## Hardening (from independent security and correctness reviews)

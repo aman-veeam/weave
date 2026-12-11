@@ -28,7 +28,10 @@ can only stop at a gate, never pass one.**
 | Orchestrator state machine, gates G1 to G3, review loop | Built | `weave/cell/orchestrator.py` |
 | Agents: Spec Analyst, Planner, Development, Test, Code Review, Validator | Built | `weave/cell/agents.py` |
 | Broadcast agent: decision log, conflict judge, context refresh | Built | `weave/cell/broadcast.py`, `decisions.py` |
-| Policy engine: autonomy L0 to L5, scopes, deny lists, kill switch | Built (Python, not OPA) | `weave/control/policy.py`, `policy.toml` |
+| Policy engine: autonomy L0 to L5, scopes, deny lists, kill switch | **Built, two engines**: Python (default) and OPA/Rego (production, `WEAVE_POLICY_ENGINE=opa`), held identical by a parity test | `weave/control/policy.py`, `opa.py`, `policy/weave.rego`, `policy.toml` |
+| Agent registry (agent cards) | Built: cards from `policy.toml`, `cells.toml` and the role prompts; version = policy version + prompt hash; changes audited | `weave/control/registry.py`, `registry_pages.py` |
+| Admin replay of a model call | Built: re-sends a stored, redacted call through the gateway on a chosen tier, linked to the original, with a line diff | `weave/replay.py` |
+| Identity (OIDC/SSO), secrets (Vault), WORM audit storage | **Not built**: need IT-owned infrastructure, see section 10 | |
 | AI gateway: budget, pause/kill, guardrails, tiers, traces | Built (not LiteLLM) | `weave/control/gateway.py` |
 | Guardrails | Built (regex rules, not Prompt Guard / Presidio) | `weave/knowledge/checks.py`, `gateway.py` |
 | Audit: hash chain + HMAC + head anchor | Built (SQLite, not WORM storage) | `weave/control/audit.py` |
@@ -38,13 +41,13 @@ can only stop at a gate, never pass one.**
 | Sandboxed checks and tests | Built (Docker) | `weave/cell/workspace.py`, `sandbox/Dockerfile` |
 | Admin console with live agents, audit timeline, gates | Built | `weave/console.py`, `live_pages.py` |
 | Read-only MCP server for developers | Built | `weave/mcp_server.py` |
-| Router (cell + model) | **Partial**: simple name match; fixed tier per role | `cells.route()`, `config.MODEL_TIERS` |
-| Intent qualifier (kNN + classifier + confidence) | **Not built** | workload comes from the Spec Analyst's output |
-| Semantic cache | **Not built** | no cache code exists |
+| Router (cell + model) | Built: intent qualifier picks the cell; model router cheapest tier first, with escalation | `cell/intent.py`, `control/router.py` |
+| Intent qualifier (kNN + profile + confidence) | **Built** (weighted score, no training; needs the RAG stack, else name match) | `weave/cell/intent.py`, `policy.toml [intent]` |
+| Semantic cache | **Built** for single-shot calls only (Spec Analyst, Broadcast judge); never in agent tool loops | `weave/control/semantic_cache.py`, migration 004, `policy.toml [gateway.cache]` |
 | Security Audit agent | **Built** | L1 read-only LLM agent, in parallel with Code Review and the Validator; critical/high findings block and go back to the builders. Runs alongside the secret scan and dependency-file block |
 | Observability agent, Knowledge Curator | **Not built** | |
 | Mutation testing, self-learning loop, adapters | **Not built** | |
-| Multi-cell federation (A2A), Jira/Confluence connectors, SSO | **Not built** | one cell, paste text, OS user is the approver |
+| Multi-cell federation (A2A), Jira/Confluence connectors, SSO | **Not built** | cards exist for humans and future A2A; no federation; paste text, OS user is the approver |
 
 "Built" means it exists, is tested offline, and has been exercised in live runs on a real model.
 
@@ -115,7 +118,12 @@ flowchart TB
 3. **G1.** The change stops. The engineer reads the CIS, answers questions (which redrafts it) or signs it. Signing
    freezes the CIS and stores its SHA-256. The engineer may lower the autonomy ceiling, never raise it.
 4. **Planning.** The Planner reads the code and writes a task DAG plus interface contracts.
-5. **G2.** The change stops. The engineer approves the plan or sends it back with feedback.
+5. **G2.** The change stops. The engineer approves the plan or sends it back with feedback. A send-back keeps the
+   plan: the Planner gets that plan plus every piece of feedback given so far (oldest first) and changes only what
+   was asked, so a small correction stays small and an earlier correction is not lost. The engineer can also edit
+   the plan directly on the change page (tasks, files, requirements, order, contracts, notes, risks). The edit gets
+   the same checks as a Planner plan, is audited as `plan.edited` with the engineer's name, and still needs G2
+   approval.
 6. **Build.** WEAVE creates a git worktree on branch `weave/<change-id>`. The plan's contracts are committed to the
    decision log. Development and Test run at the same time, each with its own write scope.
 7. **Checks.** A clean snapshot of the branch runs in Docker: tests, then a secret scan, a write-scope check, a
@@ -138,13 +146,15 @@ AIfluence/                      project folder (kept its old name; the package i
   PLAN.md                       this file
   README.md                     short user guide
   policy.toml                   policy rules (autonomy, tool allow-lists, risk profiles, deny/restricted paths)
+  policy/weave.rego             the same decision in Rego, run by the OPA server in docker-compose.yml
   cells.toml                    cell registry (repo, write scopes, checks, sandbox)
   sandbox/Dockerfile            image that runs agent-written code
   demo/k8s-restore/             demo repo template (copied by demo-init)
   demo/specs/                   sample specs
   tests/                        offline test suites
   weave/
-    __main__.py                 CLI: web, demo-init, mcp, verify, graph, prune, fetch-models, reindex, search
+    __main__.py                 CLI: web, demo-init, mcp, verify, graph, prune, fetch-models, reindex, search, cache-clear,
+                                agents, opa-sync
     config.py                   paths, model tiers, prices, limits
     db.py                       SQLite schema and helpers (control plane)
     demo.py                     demo-init implementation
@@ -154,14 +164,20 @@ AIfluence/                      project folder (kept its old name; the package i
     console.py                  dashboard, change page, gates, audit, traces, policy, graph pages
     live_pages.py               live agents, run timeline, CDC JSON feed
     kb_pages.py                 design-doc pages (upload, history, diff, quarantine)
+    registry_pages.py           /registry (agent cards) and /api/agents
+    replay.py                   admin replay of a stored model call (form, gateway call, line diff)
     mcp_server.py               read-only MCP server for developers
     control/
-      policy.py                 policy engine (allow/deny every tool call, path validation)
+      policy.py                 policy engine (allow/deny every tool call, path validation); Python engine
+      opa.py                    OPA engine: pushes policy.toml to OPA, asks it for each decision, fails closed
+      registry.py               agent cards built from policy, cells and role prompts
       gateway.py                AI gateway (every model call) and model backends
+      semantic_cache.py         gateway cache of single-shot replies (Postgres + pgvector)
       audit.py                  tamper-evident audit chain
       bus.py                    event bus / CDC stream
     cell/
-      cells.py                  reads cells.toml, routes a spec to a cell
+      cells.py                  reads cells.toml, routes a spec to a cell by name (the fallback)
+      intent.py                 intent qualifier: kNN + cell profiles + confidence, early risk hint
       intake.py                 Spec Analyst: spec to CIS, grounding, risk
       schema.py                 coerces model output into strict shapes
       orchestrator.py           state machine, gates, admin controls, graph watcher
@@ -235,6 +251,17 @@ Key rules and why:
   be unable to act (the "CaMeL" pattern in the design doc).
 - **Coerce.** `schema.cis()` forces the output into a strict shape (ids, strings, lists), so nothing downstream can
   crash on an odd model reply. Fields citing no real sentence are marked `untraced`.
+- **Qualify the cell** (`cell/intent.py`). A cell the author chose at submit always wins. Otherwise each cell gets
+  a weighted score (`policy.toml [intent]`, no training): the similarity of the CIS (title, feature, requirements)
+  to the cell's **profile** (cells.toml workload, platform, `description`, public API, scopes, plus the repo's
+  top-level names and README head), a **kNN vote** of the 5 nearest signed past changes (similarity-weighted, from
+  the `changes` table where `cis_hash` is set), and the Spec Analyst's **own workload/platform guess** read through
+  the old name match. The margin between the two best cells is the confidence; below `min_margin` there is no pick
+  and the author chooses the cell, as when routing failed before. Without embeddings (`WEAVE_RAG=0`, Postgres or
+  the models missing) it falls back to `cells.route` (method `name-match`). The result is stored in
+  `cis["intent"]` (cell, scores, margin, confidence, method, `risk_hint`), audited as `intent.qualified` and shown
+  at G1. `risk_hint` (low/medium/high, from security words, public API files named and change type) is an early
+  hint only; `classify_risk` below stays the authority.
 - **Ground.** Each entity name is looked up in the code graph (`codegraph.find`). Unresolved identifiers become
   questions for the author.
 - **Blast radius and risk.** `codegraph.impact()` returns the files, their callers and their tests.
@@ -265,6 +292,31 @@ Order of checks:
    security-restricted (`data.restricted`), and for writes inside the agent's write scope (`scope.write`) and not a
    dependency file (`supply_chain.dependency`).
 
+**Two engines, one decision.** `WEAVE_POLICY_ENGINE` picks who decides; both read `policy.toml` and return the same
+`(allowed, rule, reason)`:
+
+- `python` (default): the rules above in `policy._check_python`. Works offline and on laptops without Docker.
+- `opa` (the production setting): `policy/weave.rego` (package `weave.authz`) on the OPA server from
+  `docker-compose.yml` (`docker compose up -d opa`, image `openpolicyagent/opa:1.22.4`, bound to 127.0.0.1, the
+  `policy/` folder mounted read-only). `policy.toml` is converted to JSON and pushed to OPA (`PUT /v1/data/weave`)
+  whenever its mtime changes, and again if OPA reports it lost the data (a restart). `python -m weave opa-sync`
+  pushes it by hand and prints the OPA status. Python still does what needs the database or the OS and passes the
+  result as input: `clean_path` (None means `scope.escape`), the kill flag, the effective-level inputs (change
+  ceiling and cell max; Rego takes the minimum with the agent's `max_level`), the cell's write scope, and Windows
+  case folding (path and patterns are lower-cased before they are sent). Rego does the glob matching with
+  `glob.match` and `"/"` as delimiter. Because `policy._glob_re` lets `**/` match zero folders, Rego tries every
+  combination of keeping or dropping each `**/` (`**/.env` must match `.env`). Rego would read `[`, `{` and `\`
+  as glob syntax, so they are escaped to stay literal like in Python. Known edge: three stars before a slash
+  (`***/`) is split differently; no policy pattern uses it.
+- **Fail closed:** with `opa` selected and OPA unreachable, slow (2 s timeout) or answering nonsense, every tool call
+  is denied with rule `opa.unavailable`. If OPA answers `opa.no_data` (restarted, empty) Python re-pushes once.
+- The audit events `tool.call` and `policy.deny` carry `engine` (python or opa), so the log says who decided.
+- `tests/test_opa_parity.py` runs thousands of cases through both engines and requires identical `(allowed, rule)`:
+  every agent x tool, all ceilings, both kill switches, deny, restricted and dependency paths, write scopes, 30 glob
+  patterns, the Windows case variants and the path bypass strings from `test_adversarial.py`. It skips when OPA is
+  not reachable. Limit: anything on this machine can reach OPA on 127.0.0.1 and push data; production needs OPA
+  behind the same service-account boundary as WEAVE (see section 10, not built).
+
 Autonomy levels (design doc): L0 observe, L1 suggest, L2 draft, L3 act in a sandbox, L4/L5 off in v1. Tool levels:
 reads L0, `propose_decision` L1, writes L2, `run_tests` L3. Example: on a high-risk change the ceiling is L2, so the
 Test agent may write tests but `run_tests` is denied, and the orchestrator's own checks run them instead.
@@ -290,10 +342,13 @@ The only path to a model. `gateway.call()` runs these steps:
    IBAN (mod 97); placeholder domains (example.com, `.test`, localhost) and noreply addresses are left alone, and
    per-type counts go in the verdicts as `input_pii_redacted`. `call_tools` does the same for every content block.
 4. Pick the model from the tier: small `claude-haiku-5-5`, default `claude-sonnet-5-5`, high `claude-opus-5-5`.
-   `call_json` chooses the tier through the router (below); `call` and `call_tools` use the tier they are given.
-5. Call the backend.
-6. **Output guardrails:** redact secrets from the reply.
-7. Store a trace row (full prompt and completion), update the change's spend and the agent run's tokens, and write
+   `call_json` and `call_tools` choose the tier through the router (below); `call` uses the tier it is given.
+5. **Semantic cache** (single-shot agents only, see below). A hit returns the stored reply, writes a trace row and
+   the `model.call` audit with cost 0, tokens 0 and verdict `cache_hit {similarity, source_trace}`, and skips the
+   backend.
+6. Call the backend.
+7. **Output guardrails:** redact secrets from the reply.
+8. Store a trace row (full prompt and completion), update the change's spend and the agent run's tokens, and write
    a `model.call` audit event (prompt SHA-256, tokens, cost, guardrail verdicts, run id).
 
 `call_json()` adds a schema guardrail: parse the reply as JSON (the **last** valid object, because models sometimes
@@ -314,8 +369,27 @@ tier is a floor: critical-risk planning asks for `high` and stays on `high`. A c
 Analyst) takes the policy tier alone. It moves up one tier when a tier fails `escalate_after` (2) schema attempts,
 when the backend refuses ("declined"), or when the reply's top-level `confidence` is below `min_confidence` (0.5).
 The top tier fails as before. It does not move up when the change has less than `min_budget_to_escalate_usd` left.
-Each move is a `router.escalate` audit event (agent, from, to, reason); the trace and `model.call` audit rows show
-the tier actually used.
+Each move is a `router.escalate` audit event (agent, from, to, reason, run); the trace and `model.call` audit rows
+show the tier actually used. `call_tools` (the Deep Agents runtime, one call per step) routes the same way and
+retries a step one tier up when the backend refuses or never produces valid tool calls. An escalation sticks to the
+agent run, so its later steps start on the higher tier; this is kept in memory, so a resumed run starts over.
+
+**Semantic cache** (`control/semantic_cache.py`, table `knowledge.semantic_cache` from migration 004, settings in
+`policy.toml [gateway.cache]`). It runs after the kill/pause and budget checks and after redaction, and only for the
+agents listed there (the Spec Analyst extraction and the Broadcast conflict judge) and only when `messages` is one
+user turn. Agents that hold tools run tool loops and are never cached; the cache refuses to start if one is listed.
+- **Key:** agent + routed model + sha256 of the redacted system prompt must match exactly. The user message is found
+  by its sha256 first (no embedding), else by cosine kNN over Qwen3 document embeddings (HNSW, halfvec).
+- **A near hit needs** cosine >= `threshold` (0.95) **and the same set of numbers and code identifiers** (digits,
+  snake_case, camelCase, dotted names, quoted strings) in both prompts. Without that check "timeout 30s" and
+  "timeout 60s" (cosine 0.99) would share a reply.
+- **Stored** only after a successful call whose output guardrails changed nothing and whose input had no injection
+  flags. A reply that then fails `call_json`'s schema check is dropped from the cache. Entries expire after
+  `ttl_days` and the table is capped at `max_entries` (least recently used go first).
+- **Fails open:** Postgres or models down, `WEAVE_RAG=0` or a bad setting means the call goes to the model as
+  before; one `cache.unavailable` audit per `RAG_RETRY_S` (none when RAG is switched off on purpose).
+- `python -m weave cache-clear` deletes every entry (also the way to drop replies after changing what a prompt
+  means without changing its text).
 
 Backends (`config.BACKEND`, override with `WEAVE_BACKEND`):
 - `claude-cli`: `claude -p --tools "" --setting-sources "" --strict-mcp-config --no-session-persistence` in an empty
@@ -395,7 +469,8 @@ design review against the CIS, decisions and handoffs. Blocker or major findings
 - Model part: a verdict per requirement (met, partial, not_met, unverifiable) with evidence, plus scope creep and
   constraint violations.
 - Blocking: any must-have that is not `met`, any must-have with no test naming it, any constraint violation.
-  Verdicts are never cached.
+  Validator, security and review verdicts are never cached (the semantic cache only serves the Spec Analyst and
+  the Broadcast judge, see 7.3).
 
 ### 7.7 Decision log and Broadcast agent (`cell/decisions.py`, `cell/broadcast.py`)
 
@@ -447,7 +522,9 @@ status changes. In-process listeners (Broadcast) are called synchronously. Exter
 - `verify()` returns intact or not, the number checked, and the reason. The console checks it on every dashboard and
   audit page load; `python -m weave verify` does it from the CLI.
 - Older events written before the HMAC existed still verify by hash only.
-- Limit: a process running as the same OS user can read the key. Production needs WORM storage.
+- Limit: a process running as the same OS user can read the key. Production needs WORM storage (section 10, not built).
+- Besides tool calls and model calls it records `admin.replay` (a human re-sent a stored model call) and
+  `registry.changed` (an agent card's version changed).
 
 ### 7.11 Workspace, snapshot and sandbox (`cell/workspace.py`)
 
@@ -509,11 +586,28 @@ CSP with **no JavaScript at all**; every value HTML-escaped. Live pages refresh 
 | `/live` | running agents (model, level, step, tokens, cost, current action), roster, protocols, event stream |
 | `/run/<id>` | one agent run: timeline, subscriptions, broadcast notices, final report |
 | `/audit` | plain-English audit timeline with tamper check; filters: human, agent, blocked, model, knowledge, system |
-| `/trace/<id>` | exact system prompt, messages and completion of one model call |
+| `/trace/<id>` | exact system prompt, messages and completion of one model call; a **Replay** form (CSRF-protected, optional model tier) |
 | `/policy` | effective autonomy per cell, agent and risk; raw `policy.toml` and `cells.toml` |
+| `/registry` | one agent card per role: purpose, kind, level, tools with levels, model tier, write scope per cell, input, output, version. Built live, so it cannot disagree with the policy. Also `/api/agents` (JSON) and `python -m weave agents` |
 | `/graph` | code graph search and rebuild |
 | `/kb` | design docs: upload, history, diff, approve, quarantine, revert |
 | `/api/events` | CDC stream as JSON |
+
+**Agent registry.** `control/registry.py` builds a card per agent in `policy.toml`: name, role, one-line description,
+kind (model, rules or both), `max_level`, tools with their levels, model tier (and the `[router.start]` tier when that
+section exists), write scope per cell from `cells.toml`, what it takes, what it returns (the report's required keys),
+and `version` = the `policy.toml` version + the first 12 hex of the sha256 of its role prompt. Agents never see cards:
+they are for humans and for future A2A. When any version differs from the last recorded one (setting
+`registry_versions`), `registry.changed` goes to the audit log; this is checked whenever `/registry` or `/api/agents`
+is loaded. An agent that is in `policy.toml` but missing from the registry table still gets a card (kind "unknown").
+
+**Admin replay.** The Replay form on `/trace/<id>` re-sends the stored, already redacted system prompt and messages
+through `gateway.call` as agent `admin_replay`, so the kill switch, budget, redaction, output scan, trace and audit all
+apply, and the cost is charged to the same change. It audits `admin.replay` (original trace id, the human from
+`orchestrator.human()`), stores the new trace with `replay_of` pointing at the original, and shows both completions side
+by side with a line diff (`difflib`, escaped). A replay never runs a tool and never changes the change's state. It is
+refused under the kill switch, for a paused change (the gateway would block forever) and for calls that used native tool
+blocks (only plain text conversations).
 
 `narrate.py` turns each event into a sentence, for example "Policy blocked the Test agent from running the tests:
 its autonomy level is too low for this. (run_tests needs L3; test runs at L2 for this change)". Consecutive reads by
@@ -541,13 +635,13 @@ of -6 are refused. Everything runs offline after `python -m weave fetch-models`.
 | `changes` | one row per change: status, cell, CIS and its hash, plan, risk, ceiling, budget, spend, round, branch, worktree, flags |
 | `audit` | hash-chained, HMAC'd events (never pruned) |
 | `events` | CDC stream (pruned by retention) |
-| `traces` | full prompt/completion per model call, linked to the run |
+| `traces` | full prompt/completion per model call, linked to the run; `replay_of` is the original trace id for an admin replay |
 | `runs` | one row per agent run (live view) |
 | `ledger` | run ledger: CIS versions, plans, handoffs, checks, reviews, validations, gate records, human feedback |
 | `decisions` | shared decision log |
 | `inbox` | Broadcast notices per run (delivered / acked) |
 | `nodes`, `edges` | code graphs (main and overlays) |
-| `settings` | kill switch, graph SHA per cell |
+| `settings` | kill switch, graph SHA per cell, `registry_versions` (last recorded agent card versions) |
 
 Migrations: `db.MIGRATIONS` adds columns with `ALTER TABLE` and ignores "already exists".
 
@@ -559,7 +653,8 @@ Migrations: `db.MIGRATIONS` adds columns with `ALTER TABLE` and ignores "already
 
 | Key | Meaning |
 |---|---|
-| `workload`, `platform` | used for routing a spec to this cell |
+| `workload`, `platform` | used for routing a spec to this cell (name match; also the analyst's guess in the intent score) |
+| `description` | optional sentence on what the cell owns; part of its intent profile |
 | `repo` | path, relative path, or `@data/...` inside `WEAVE_HOME` |
 | `url` | optional `https://github.com/<owner>/<repo>.git`: G3 is the review of a PR opened there, instead of a console G3 and local merge |
 | `base_branch` | branch worktrees start from and merges go into |
@@ -574,9 +669,10 @@ Migrations: `db.MIGRATIONS` adds columns with `ALTER TABLE` and ignores "already
 
 ### `policy.toml`
 
-`[autonomy]` tool levels, `[agents.<name>]` max level and tool list, `[risk.<class>]` ceiling, budget, plan tier and
-fast lane, `[router]` tier ladder, per-agent start tier and escalation limits, `[paths]` deny, restricted and
-dependency files. Change it by reviewed PR only; it is reloaded when the
+`[autonomy]` tool levels, `[agents.<name>]` max level and tool list, `[gateway.cache]` semantic-cache agents,
+threshold, TTL and size cap, `[intent]` intent-qualifier weights, top-k and minimum margin, `[router]` tier ladder,
+per-agent start tier and escalation limits, `[risk.<class>]` ceiling, budget, plan tier and fast lane, `[paths]`
+deny, restricted and dependency files. Change it by reviewed PR only; it is reloaded when the
 file changes.
 
 ### Environment variables
@@ -586,6 +682,8 @@ file changes.
 | `WEAVE_HOME` | `C:\weave-data` | data folder |
 | `WEAVE_KEYS` | `%LOCALAPPDATA%\weave-keys` | audit key and anchor |
 | `WEAVE_POLICY`, `WEAVE_CELLS` | project files | alternate config |
+| `WEAVE_POLICY_ENGINE` | `python` | `opa` for production (fails closed if OPA is down); see 7.2 |
+| `WEAVE_OPA_URL` | `http://127.0.0.1:8181` | where the OPA server listens |
 | `WEAVE_BACKEND` | `anthropic` if a key is set, else `claude-cli` | model backend |
 | `ANTHROPIC_API_KEY` | none | SDK credentials |
 | `WEAVE_MIN_SCORE` | -6 | design-doc search refusal threshold |
@@ -597,7 +695,8 @@ Limits in `config.py`: model timeout 600 s, 3 review rounds, 30 agent steps, che
 ### CLI
 
 `web`, `demo-init [--force]`, `mcp`, `verify`, `graph <cell>`, `prune --days N`, `fetch-models`, `reindex`,
-`search "<query>"`.
+`search "<query>"`, `cache-clear` (empty the gateway's semantic cache), `agents` (print the agent cards), `opa-sync`
+(push `policy.toml` to OPA and print its status).
 
 ---
 
@@ -618,6 +717,20 @@ Limits in `config.py`: model timeout 600 s, 3 review rounds, 30 agent steps, che
 Known limits: same-OS-user processes can read the audit key and database; Docker shares the host kernel; there is a
 single user; and the configured model provider receives the code.
 
+### Not built: identity, secrets and WORM audit storage
+
+Decided 2026-12-11: the control plane gets the OPA policy engine, the agent registry and admin replay. These three
+stay documented as later work because each one needs infrastructure that IT owns and that no developer laptop has.
+
+| Not built | Why not now | What is needed |
+|---|---|---|
+| **OIDC / SSO and roles** (today: a single-use local login link, and the approver is the OS user) | Needs an identity provider, a registered client and group claims to map to roles (author, approver, admin) | An OIDC client for the company IdP (issuer URL, client id and secret, redirect URI), the group-to-role mapping, and `Approved-by` taken from the verified token instead of `getpass.getuser()`. The console must then stop binding to 127.0.0.1 only and sit behind TLS |
+| **Vault (secrets)** (today: the audit HMAC key is a file in `%LOCALAPPDATA%`, the model key is an environment variable) | Needs a Vault server, an auth method for WEAVE and a policy that lets only WEAVE read its paths | A Vault address and a role or AppRole for the WEAVE service account, secret paths for the audit key, the model API key and the database password, and code that reads them at start and on rotation |
+| **WORM audit storage** (today: SQLite plus HMAC plus a head anchor; a process running as the same OS user can still read the key and rewrite everything consistently) | Needs a write-once store with retention that WEAVE's own account cannot shorten | An object store with Object Lock in compliance mode (for example S3 or Azure immutable blob), a service account that may only append, and a shipper that writes each signed event as it is recorded. `audit.verify()` would then also compare against the store |
+
+Until then: run WEAVE only on a machine you trust, keep `WEAVE_KEYS` outside the data folder, and treat the audit log
+as tamper-evident, not tamper-proof.
+
 ---
 
 ## 11. Testing
@@ -631,6 +744,9 @@ backend through `gateway.BACKENDS[config.BACKEND]`, so no money is spent and res
 | `test_e2e.py` | a full change through G1, G2 and G3 with a review loop, a policy denial, a merge, runs, CDC, overlay events, broadcast delivery and the Haiku judge; kill switch |
 | `test_control.py` | policy rules, ceiling, kill switch, audit tamper detection, guardrails, code graph, JSON parsing |
 | `test_adversarial.py` | console auth, CSRF, XSS, odd model shapes; about 30 path-bypass variants; symlinks; git option injection; garbage model output; secrets; budget; pause; kill; double gates; ceiling; concurrent changes; idempotent worktrees |
+| `test_opa_parity.py` | OPA and Python engines give identical `(allowed, rule)` on thousands of cases (needs `docker compose up -d opa`, skips otherwise); fail-closed and re-sync against a stub server |
+| `test_registry.py` | a card for every agent, version follows the prompt and the policy, `registry.changed` audited once, page escaping |
+| `test_replay.py` | replay creates a linked trace and an audit event, charges the change, refused under kill, paused and budget limits, CSRF |
 | `test_regressions.py` | one test per finding from the independent reviews (audit truncation and rewrite, leaks, redaction, envelopes, option injection, G2 bypass, merge conflict, restart, ripple, parse speed, sandbox escape, snapshot, git metadata, non-ASCII paths, report shapes) |
 
 How to add a test: start from `test_e2e.FakeModel` (it switches on the role line in the system prompt) or call the
@@ -693,19 +809,18 @@ probably a timing-based test (pause, kill or concurrency). Still to investigate.
 
 ## 14. Roadmap (what to build next, in order)
 
-1. **Intent qualifier.** Embed the spec with the local model, find the nearest past specs (kNN), vote on workload,
-   platform and change type, produce a calibrated confidence, and ask the human below a threshold. Store labels from
-   G1 approvals so it learns. Replace `cells.route()`.
+1. **Intent qualifier: built** (7.1). Still open: calibrate `min_margin` and the weights on real signed changes,
+   and vote on change type and platform too.
 2. **Model router.** Cheapest tier first; escalate when an output guardrail or the validator fails; track per-model
    failure rate with a circuit breaker; log the routing reason in the audit event.
-3. **Semantic cache.** A SQLite table keyed by question embedding + cell + branch + scope, storing the graph node
-   ids and signatures each answer cited. Evict on `kg.node.changed` for those nodes (and 1-hop callers). Validate on
-   hit (all cited nodes unchanged). Never cache Validator, security or gate verdicts. Audit 1% of hits.
+3. **Semantic cache: built** for single-shot calls (7.3). Open: caching knowledge answers (keyed by cell and branch,
+   evicted on `kg.node.changed`) and auditing a sample of hits.
 4. **Security Audit agent:** Semgrep, Trivy and Gitleaks in the sandbox, with model triage; may block G3 at high risk.
 5. **Mutation testing** in the Validator, to prove tests can fail.
 6. **tree-sitter** parsing for more languages and real call resolution.
-7. **Production platform swaps:** Postgres (+ pgvector), Temporal, NATS, OPA, LiteLLM, Langfuse, WORM audit storage,
-   SSO and roles, a service account, gVisor/Kata sandboxing.
+7. **Production platform swaps:** Postgres (+ pgvector), Temporal, NATS, LiteLLM, Langfuse, WORM audit storage,
+   OIDC/SSO and roles, Vault, a service account, gVisor/Kata sandboxing. (OPA is done; the identity, Vault and WORM
+   items need IT infrastructure, see section 10.)
 8. **More cells and A2A federation;** Jira/Confluence connectors.
 9. **Knowledge Curator** and the eval-gated self-improvement loop.
 

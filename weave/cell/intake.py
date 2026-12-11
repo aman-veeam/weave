@@ -1,13 +1,14 @@
 """Intake: human spec -> Change Intent Spec (CIS).
 
-normalize (numbered sentences [S1]..) -> quarantined extractor (model with NO tools) -> grounding against the code
-graph (deterministic) -> impact preview / blast radius -> risk class, autonomy ceiling, budget (policy) -> questions.
+normalize (numbered sentences [S1]..) -> quarantined extractor (model with NO tools) -> intent qualifier (which cell)
+-> grounding against the code graph (deterministic) -> impact preview / blast radius -> risk class, autonomy ceiling,
+budget (policy) -> questions.
 """
 import re
 
 from ..control import audit, gateway, policy
 from ..knowledge import codegraph, docmodel, parse
-from . import cells, schema
+from . import cells, intent, schema
 
 
 def to_markdown(filename: str, data: bytes) -> str:
@@ -94,9 +95,11 @@ def analyze(change: dict, extra_answers: str = "") -> dict:
             if not item["source"]:
                 item["untraced"] = True
 
-    cell_id = change["cell"] or cells.route(cis["workload"], cis["platform"])
-    if not cell_id:
-        raise gateway.GatewayError("No cell matches this workload/platform; pick a cell when submitting the spec")
+    qualified = intent.qualify(change, cis)  # None: no confident cell, the author picks one
+    if not qualified:
+        raise gateway.GatewayError("No cell matches this spec with enough confidence; pick a cell when submitting the spec")
+    cis["intent"] = qualified
+    cell_id = qualified["cell"]
     cell = cells.get(cell_id)
     codegraph.build(cell)
 

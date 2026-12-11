@@ -1,8 +1,8 @@
 """AI gateway: the single path for every model call.
 
 kill/pause check -> budget check -> input guardrails (secret and PII redaction, injection flags) -> route to a model
-tier -> backend -> output guardrails (secret scan; grounding and scope for JSON reports) -> trace + audit. Callers
-never talk to a model directly.
+tier -> semantic cache (single-shot agents only) -> backend -> output guardrails (secret scan; grounding and scope
+for JSON reports) -> trace + audit. Callers never talk to a model directly.
 """
 import hashlib
 import json
@@ -16,7 +16,7 @@ import uuid
 
 from .. import config, db
 from ..knowledge import checks
-from . import audit, guards, policy, router
+from . import audit, guards, policy, router, semantic_cache
 
 
 class GatewayError(Exception):
@@ -291,7 +291,7 @@ _last = threading.local()  # this thread's latest trace id, so call_json can add
 
 
 def _record(change_id, agent, model, tier, run_id, system, prompt_json, completion, tin, tout, cost, verdicts):
-    """Trace row, run and change spend, and the model.call audit entry."""
+    """Trace row, run and change spend, and the model.call audit entry. Returns the trace id."""
     tid = uuid.uuid4().hex[:16]
     with db.tx() as c:
         c.execute("INSERT INTO traces(id,ts,change_id,agent,model,system,prompt,completion,tokens_in,tokens_out,cost,"
@@ -306,6 +306,7 @@ def _record(change_id, agent, model, tier, run_id, system, prompt_json, completi
     audit.record(agent, "model.call", change_id, model=model, backend=config.BACKEND, trace=tid, run=run_id, tier=tier,
                  prompt_sha256=hashlib.sha256((system + prompt_json).encode()).hexdigest(),
                  tokens_in=tin, tokens_out=tout, cost=round(cost, 6), guardrails=verdicts)
+    return tid
 
 
 def call(change_id: str, agent: str, system: str, messages: list[dict], tier: str = "default", run_id: str = "") -> str:
@@ -327,13 +328,22 @@ def call(change_id: str, agent: str, system: str, messages: list[dict], tier: st
     if inj:
         verdicts["input_injection_patterns"] = inj  # content is wrapped as untrusted data; flagged, not blocked
 
+    ticket = None if inj else semantic_cache.lookup(agent, model, system, clean)
+    if ticket and ticket.hit:  # after the kill, pause and budget checks and the redaction above: a hit skips only the model
+        verdicts["cache_hit"] = {"similarity": ticket.hit.similarity, "source_trace": ticket.hit.source_trace}
+        _record(change_id, agent, model, tier, run_id, system, json.dumps(clean, ensure_ascii=False),
+                ticket.hit.completion, 0, 0, 0.0, verdicts)
+        return ticket.hit.completion
+
     text, tin, tout, cost = BACKENDS[config.BACKEND](model, system, clean)
 
     text, out_red = redact(text)
     if out_red:
         verdicts["output_secrets_redacted"] = sorted(set(out_red))
-    _record(change_id, agent, model, tier, run_id, system, json.dumps(clean, ensure_ascii=False), text, tin, tout,
-            cost, verdicts)
+    tid = _record(change_id, agent, model, tier, run_id, system, json.dumps(clean, ensure_ascii=False), text, tin,
+                  tout, cost, verdicts)
+    if ticket and not out_red:  # a reply the output guardrails had to alter is not reused
+        semantic_cache.save(ticket, text, tid)
     return text
 
 
@@ -467,6 +477,7 @@ def call_json(change_id, agent, system, messages, tier=None, required=(), attemp
                     raise ValueError(f"missing keys: {', '.join(missing)}")
             except ValueError as e:
                 failed += 1
+                semantic_cache.reject_last()  # a cached or just-cached reply that fails the schema must not be served again
                 audit.record("gateway", "guardrail.schema_retry", change_id, agent=agent, error=str(e), attempt=failed, tier=t)
                 msgs = msgs + [{"role": "assistant", "content": text[:4000]},
                                {"role": "user", "content": f"Your reply was rejected by the output check: {e}. "

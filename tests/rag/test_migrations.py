@@ -20,10 +20,12 @@ def tables(db, schema="knowledge"):
 
 def test_real_migrations_apply_then_are_a_no_op(fresh_db):
     m = Migrator(fresh_db)
-    assert m.migrate() == [1, 2]
+    everything = [x.version for x in m.available()]
+    assert everything[:2] == [1, 2] and 4 in everything
+    assert m.migrate() == everything
     assert m.migrate() == []
     assert m.migrate() == []
-    assert set(m.applied()) == {1, 2}
+    assert set(m.applied()) == set(everything)
 
 
 def test_real_migration_installs_pinned_extensions(migrated_db):
@@ -32,7 +34,7 @@ def test_real_migration_installs_pinned_extensions(migrated_db):
 
 
 def test_real_migration_creates_tables(migrated_db):
-    assert tables(migrated_db) == {"schema_migrations", "index_state", "embedding_cache"}
+    assert {"schema_migrations", "index_state", "embedding_cache", "semantic_cache"} <= tables(migrated_db)
 
 
 def test_bookkeeping_row_records_name_and_checksum(migrated_db):
@@ -40,12 +42,14 @@ def test_bookkeeping_row_records_name_and_checksum(migrated_db):
         rows = c.execute(text("SELECT version, name, sha256 FROM knowledge.schema_migrations ORDER BY version")).all()
     real = Migrator(migrated_db).available()
     assert [(r.version, r.name, r.sha256) for r in rows] == [(m.version, m.name, m.sha256) for m in real]
-    assert [r.name for r in rows] == ["001_extensions_and_index_state.sql", "002_embedding_cache.sql"]
+    assert [r.name for r in rows][:2] == ["001_extensions_and_index_state.sql", "002_embedding_cache.sql"]
+    assert "004_semantic_cache.sql" in [r.name for r in rows]
 
 
 def test_real_migration_files_are_well_named():
     names = sorted(p.name for p in MIGRATIONS_DIR.glob("*.sql"))
-    assert names == ["001_extensions_and_index_state.sql", "002_embedding_cache.sql"]
+    assert names[:2] == ["001_extensions_and_index_state.sql", "002_embedding_cache.sql"]
+    assert "004_semantic_cache.sql" in names
 
 
 # ---- the Migrator mechanics, on temporary migration folders ---------------------------------------------------
