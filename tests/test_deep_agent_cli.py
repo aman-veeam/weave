@@ -96,9 +96,11 @@ def test_a_model_that_never_returns_valid_calls_fails_the_task_and_is_still_bill
     run = agents.Run(orchestrator.get(cid), cell, "review", "R0-review", Path(cell["repo"]))
     with pytest.raises(gateway.GatewayError, match="did not return valid tool calls after 3 attempts"):
         agents.run_agent(run, agents.REVIEW.format(header="h"), "r", agents.REVIEW_SCHEMA, required=("verdict",))
-    assert len(fake.calls) == 3
-    (call,) = _audit(cid, "model.call")
-    assert "tool_protocol_failed" in call["guardrails"] and call["cost"] == pytest.approx(0.006)
+    assert len(fake.calls) == 6  # 3 attempts on the review's start tier, then 3 more after the router escalates
+    calls = _audit(cid, "model.call")
+    assert [c["tier"] for c in calls] == ["default", "high"]
+    assert all("tool_protocol_failed" in c["guardrails"] and c["cost"] == pytest.approx(0.006) for c in calls)
+    assert [e["reason"] for e in _audit(cid, "router.escalate")] == ["tool_protocol"]
     assert db.one("SELECT status FROM runs WHERE id=?", (run.id,))["status"] == "failed"
 
 

@@ -56,7 +56,7 @@ def test_agent_resumes_from_its_last_step_after_a_crash(cell, monkeypatch):
 
 
 def test_a_failed_agent_task_starts_fresh_next_time(cell, monkeypatch):
-    replies = iter(["not json", "not json", "not json", act(("finish", {"summary": "ok"}))])
+    replies = iter(["not json"] * 5 + [act(("finish", {"summary": "ok"}))])  # 2 tries on default, 3 on high
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, s, msgs: (next(replies), 10, 10, 0.0))
     cid = _change(cell, "building")
     first = agents.Run(orchestrator.get(cid), cell, "test", "R0-test", Path(cell["repo"]))
