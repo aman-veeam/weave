@@ -2,7 +2,7 @@
 
     START --by status--> intake --standard--> gate_g1 --> plan --> gate_g2 --> prepare_round
                            +--low risk--> fast_plan --> gate_g1 (G1 and G2 in one approval) --> prepare_round
-    prepare_round --> [dev | test] --> commit --> check --pass--> [review | validate | security] --> judge --clean--> gate_g3
+    prepare_round --> [dev | test] --> commit --> check --pass--> [review | validate | security] --> judge --clean--> gate_g3 (a cell with a GitHub url: open the PR and END)
                                                    +--fail--> next_round <--blockers--+
     next_round --rounds left--> prepare_round;  --round limit--> escalate
 
@@ -43,7 +43,7 @@ class Stop(Exception):
 REVIEWERS = ["review", "validate", "security"]  # run in parallel after checks pass, joined at judge
 ENTRY = {"intake": "intake", "planning": "plan", "building": "prepare_round", "checking": "check",
          "reviewing": REVIEWERS}
-CLOSED = ("rejected", "merged", "approved")  # a thread still paused at a gate is closed when it reaches these
+CLOSED = ("rejected", "merged", "approved", "pr_open")  # a thread still paused at a gate is closed when it reaches these
 RECURSION_LIMIT = 500                        # supersteps per invoke; one review round is seven
 GATES = ("gate_g1", "gate_g2", "gate_g3", "escalate")
 
@@ -319,6 +319,8 @@ def judge_node(state: ChangeState):
         return Command(goto="next_round",
                        update={"why": f"{len(rev_block)} review finding(s), {len(blocking)} validator block(s) and "
                                       f"{len(sec_block)} security finding(s)"})
+    if c["cell"].get("url"):  # G3 is the GitHub review: open the PR and end the thread
+        return Command(goto=END if o.open_pr_after_review(ch) else "escalate")
     o.set_status(ch["id"], "await_g3", "Ready for PR approval (G3)")
     return Command(goto="gate_g3")
 
@@ -352,7 +354,7 @@ def build() -> StateGraph:
     g.add_node("review", review_node)
     g.add_node("validate", validate_node)
     g.add_node("security", security_node)
-    g.add_node("judge", judge_node, destinations=("gate_g3", "next_round"))
+    g.add_node("judge", judge_node, destinations=("gate_g3", "next_round", "escalate", END))
     g.add_node("next_round", next_round, destinations=("prepare_round", "escalate"))
     for name in GATES:
         g.add_node(name, _gate(name), destinations=tuple(NEXT))

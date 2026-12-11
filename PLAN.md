@@ -85,7 +85,7 @@ flowchart TB
   C --> R[Code Review + Validator, in parallel]
   R -->|blocking finding, max 3 rounds| B
   R --> G3{{G3: human approves PR}}
-  G3 --> M[Merge + code graph rebuild]
+  G3 --> M[Cell with a url: GitHub PR review, merged there. Otherwise merge. Then code graph rebuild]
   subgraph Control plane
     POL[Policy engine]
     GW[AI gateway]
@@ -122,9 +122,12 @@ flowchart TB
    dependency-file check and an empty-change check. Failure sends the output back to Development.
 8. **Review.** Code Review and the Requirements Validator run in parallel. A blocker or major finding, or a must-have
    requirement not met, sends the change back to Development. After 3 rounds it escalates to a human.
-9. **G3.** The change stops. The engineer sees the diff, check results, traceability matrix and review findings,
-   then approves (WEAVE merges with signed trailers) or requests changes.
-10. After a merge, the code graph rebuilds and publishes `kg.node.changed` for whatever moved.
+9. **G3.** For a cell with a `url`, G3 is the GitHub pull request review: when the checks and reviewers pass, WEAVE
+   pushes the branch and opens the PR itself, and the approval and merge happen on GitHub (no console click). For a
+   cell without one, the change stops: the engineer sees the diff, check results, traceability matrix and review
+   findings, then approves (merged locally with signed trailers) or requests changes.
+10. After a merge (local, or seen by the PR watcher), the code graph rebuilds and publishes `kg.node.changed` for
+    whatever moved.
 
 ---
 
@@ -202,7 +205,8 @@ states wait for a POST from the console.
 | `building` | Development + Test | `checking` |
 | `checking` | System | pass: `reviewing`; fail: `building` (next round) or `escalated` |
 | `reviewing` | Code Review + Validator | clean: `await_g3`; blocking: `building` (next round) or `escalated` |
-| `await_g3` | **Human** | approve: `merged` (or `approved` if the checkout is dirty); request changes: `building` |
+| `await_g3` | **Human** (cells without a `url`) | approve: `merged` (or `approved` if the checkout is dirty); request changes: `building` |
+| `pr_open` | **Human, on GitHub** (cells with a `url`) | the watcher sets `merged`, or `rejected` if the PR is closed unmerged; changes requested: `building` (new round), then back to `pr_open` |
 | `escalated` | **Human** | retry, request changes (only if something was built), or reject |
 | `merged`, `approved`, `rejected`, `failed`, `killed` | none | final |
 
@@ -215,6 +219,8 @@ Key rules and why:
 - **Kill.** The kill flag is checked before every model call, before every tool call and between steps.
 - **Gates are serialized** (`_serial` lock), so a double click cannot pass a gate twice.
 - **Merge conflicts** abort cleanly (`git merge --abort`) and leave the change at G3.
+- **GitHub failures** (push or `gh` fails, `gh` missing) are audited as `change.pr_failed` and escalate the change,
+  so the human can approve the escalation and try again. Opening twice reuses the open PR.
 
 ---
 
@@ -424,6 +430,25 @@ status changes. In-process listeners (Broadcast) are called synchronously. Exter
 
 - **Worktree:** `git worktree add -b weave/<id>`, never your own checkout. Agent commits use the author
   `WEAVE Agent` and trailers `WEAVE-Change`, `WEAVE-CIS`, `Sponsored-by`. The G3 merge commit adds `Approved-by`.
+- **GitHub PR as G3** (`cell/github.py`, cells with a `url`): the clone's `origin` push URL stays
+  `no-push://weave-never-pushes`. When a round passes the checks (the secret scan included, because the branch now
+  leaves the machine without a human click) and the three reviewers, the judge pushes `weave/<id>` to the cell's URL by
+  naming it in the command, never forced and never the base branch, and runs `gh pr create` (or reuses the open PR).
+  The body holds the change id, CIS sha256, "opened by WEAVE after automated checks and reviews; approval happens in
+  this PR review" (an approved escalation names the human and what it overrode), a requirement summary, the last
+  round's checks and reviews, and the round count. `owner/repo` is parsed strictly from
+  `https://github.com/<owner>/<repo>(.git)`.
+- **Long-open PRs** (`watch_prs`): a PR may stay open for weeks, so the watcher keeps all its state in the `changes`
+  row (`pr_checked_at`, `pr_activity_at`, `pr_last_review_at`, `pr_decision`, `pr_reviewer`, `pr_flags`) and a restart
+  loses nothing. It asks `gh pr view` every 60 s for the first day after the PR opened or last had activity, every
+  10 minutes up to 7 days, then hourly, so a backlog stays far under the GitHub rate limit. Merged: the base branch is
+  fetched into the clone (fast-forward only when that is safe), the code graph and vector index are rebuilt, the G3
+  gate is recorded with the GitHub login(s) of the approving reviews (else the merger) as approver, and the change is
+  `merged`. Closed unmerged: `rejected`, with a rejected G3 record. A review that requests changes (newer than
+  `pr_last_review_at`) becomes untrusted human feedback (review body plus inline comments), gets a fresh budget like a
+  retry, and runs a new round; the new commits are pushed to the same branch (never forced) and the same PR updates.
+  At the round limit it escalates in the console. A conflicting PR gets a note (`change.pr_conflict`, once; WEAVE never
+  rebases it) and a PR with no activity for `PR_STALE_DAYS` (7) a note (`change.pr_stale`, once).
 - **File tools** go through `_resolve`, which rejects symlinks and junctions on the path and anything resolving
   outside the worktree.
 - **Snapshot:** checks and tests never run on the live worktree. `snapshot()` copies exactly what git would commit
@@ -456,8 +481,8 @@ CSP with **no JavaScript at all**; every value HTML-escaped. Live pages refresh 
 
 | Page | Purpose |
 |---|---|
-| `/` | stats, **Waiting for you** (every change at a human gate and what it needs), submit spec, control plane, all changes |
-| `/change/<id>` | step bar (human gates marked), **YOUR DECISION** panel, CIS, plan, evidence, agents, who wrote which file, diff, decision log, **Human decisions**, plain-English activity, raw ledger, model calls, original spec |
+| `/` | stats, **Waiting for you** (every change at a human gate and what it needs), **Open PRs** (waiting on GitHub), submit spec, control plane, all changes |
+| `/change/<id>` | step bar (human gates marked), **GitHub review** panel for a PR (link, review decision, last reviewer, days open, conflict and stale flags, last checked), **YOUR DECISION** panel, CIS, plan, evidence, agents, who wrote which file, diff, decision log, **Human decisions**, plain-English activity, raw ledger, model calls, original spec |
 | `/live` | running agents (model, level, step, tokens, cost, current action), roster, protocols, event stream |
 | `/run/<id>` | one agent run: timeline, subscriptions, broadcast notices, final report |
 | `/audit` | plain-English audit timeline with tamper check; filters: human, agent, blocked, model, knowledge, system |
@@ -513,6 +538,7 @@ Migrations: `db.MIGRATIONS` adds columns with `ALTER TABLE` and ignores "already
 |---|---|
 | `workload`, `platform` | used for routing a spec to this cell |
 | `repo` | path, relative path, or `@data/...` inside `WEAVE_HOME` |
+| `url` | optional `https://github.com/<owner>/<repo>.git`: G3 is the review of a PR opened there, instead of a console G3 and local merge |
 | `base_branch` | branch worktrees start from and merges go into |
 | `max_level` | highest autonomy any agent may have in this cell |
 | `public_api` | paths that raise the risk to high when in the blast radius |

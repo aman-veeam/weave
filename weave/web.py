@@ -229,4 +229,5 @@ def run(port: int = 8765):
     print(f"\nWEAVE console is running. Open this URL once (it sets your session and then stops working):\n  http://127.0.0.1:{port}/?token={ENTRY}\n")
     orchestrator.resume_all()
     orchestrator.watch_knowledge()
+    orchestrator.watch_prs()
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

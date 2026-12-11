@@ -4,9 +4,9 @@ import json
 AGENTS = {"spec_analyst": "Spec Analyst", "planner": "Planner", "development": "Development agent",
           "test": "Test agent", "review": "Code Review agent", "validator": "Requirements Validator", "security": "Security Audit agent",
           "broadcast": "Broadcast agent", "orchestrator": "Orchestrator", "gateway": "AI gateway",
-          "knowledge_ingestor": "Knowledge ingestor", "admin": "Admin"}
+          "knowledge_ingestor": "Knowledge ingestor", "admin": "Admin", "github": "GitHub"}
 GATES = {"G1": "signed the Change Intent Spec (G1)", "G1+G2": "signed the CIS and approved the plan (G1+G2)",
-         "G2": "reviewed the plan (G2)", "G3": "reviewed the pull request (G3)",
+         "G2": "reviewed the plan (G2)", "G3": "reviewed the pull request (G3, on GitHub for cells with a url)",
          "ESCALATION": "the escalated change and merged it, overriding what the agents left open"}
 VERDICT = {"approved": "approved", "rejected": "rejected", "revise": "answered the open questions",
            "changes_requested": "requested changes"}
@@ -23,8 +23,8 @@ STATUS = {"intake": "the Spec Analyst is reading the spec", "await_g1": "waiting
           "planning": "the Planner is drafting the plan", "await_g2": "waiting for a human to approve the plan (G2)",
           "building": "Development and Test are working", "checking": "deterministic checks are running",
           "reviewing": "Code Review, the Validator and Security Audit are reviewing", "await_g3": "waiting for a human to approve the PR (G3)",
-          "escalated": "stopped, waiting for a human", "merged": "merged", "approved": "approved", "rejected": "rejected",
-          "failed": "failed", "killed": "killed"}
+          "escalated": "stopped, waiting for a human", "merged": "merged", "approved": "approved", "pr_open": "pull request open on GitHub",
+          "rejected": "rejected", "failed": "failed", "killed": "killed"}
 CATEGORIES = [("", "Everything"), ("human", "Human decisions"), ("agent", "Agent actions"), ("blocked", "Blocked"),
               ("model", "Model calls"), ("knowledge", "Knowledge"), ("system", "System")]
 
@@ -56,7 +56,7 @@ def describe(kind: str, actor: str, d: dict) -> dict:
         return out("human", f"{a} submitted a new spec ({d.get('spec', '')})")
     if kind == "change.status":
         return out("system", f"Now {STATUS.get(d.get('status', ''), d.get('status', ''))}. {d.get('note', '')}".strip(),
-                   "bad" if d.get("status") in ("escalated", "failed", "killed") else "ok" if d.get("status") == "merged" else "")
+                   "bad" if d.get("status") in ("escalated", "failed", "killed") else "ok" if d.get("status") in ("merged", "pr_open") else "")
     if kind == "cis.drafted":
         return out("agent", f"Spec Analyst drafted the CIS: {d.get('requirements')} requirements, risk {d.get('risk')}, "
                             f"autonomy ceiling L{d.get('ceiling')}" + (f", {len(d['warnings'])} warning(s)" if d.get("warnings") else ""),
@@ -125,7 +125,26 @@ def describe(kind: str, actor: str, d: dict) -> dict:
                    f"Reviewers found {rb} blocking review finding(s), {vb} validator block(s) and {sb} security finding(s)",
                    "ok" if clean else "bad")
     if kind == "change.merged":
-        return out("human", f"{a} merged the change into {d.get('into')} ({str(d.get('sha'))[:10]})", "ok")
+        return out("human", f"{a} merged the change into {d.get('into')} ({str(d.get('sha'))[:10]})"
+                   + (f" on GitHub (PR #{d.get('pr')})" if d.get("via") == "github" else ""), "ok")
+    if kind == "change.pr_opened":
+        return out("system", f"{'Found the open' if d.get('reused') else 'Opened a'} GitHub pull request #{d.get('number')} "
+                             f"({d.get('url')}). Approval and merge happen on GitHub", "ok")
+    if kind == "change.pr_updated":
+        return out("system", f"Pushed the new round to GitHub pull request #{d.get('number')}; it updates in place", "ok")
+    if kind == "change.pr_changes_requested":
+        return out("human", f"{a} requested changes on GitHub pull request #{d.get('pr')}"
+                   + ("; the round limit is reached, a human has to decide" if d.get("escalated") else ": a new round starts"), "warn")
+    if kind == "change.pr_conflict":
+        return out("system", f"Pull request #{d.get('pr')} conflicts with {d.get('base')}: resolve it on GitHub or request changes", "warn")
+    if kind == "change.pr_stale":
+        return out("system", f"Pull request #{d.get('pr')} has had no activity for {d.get('days')} days", "warn")
+    if kind == "change.pr_failed":
+        return out("system", f"The branch could not be pushed or the GitHub pull request could not be opened: {d.get('error')}", "bad")
+    if kind == "change.pr_closed":
+        return out("system", f"Pull request #{d.get('pr')} was closed on GitHub without merging", "bad")
+    if kind == "change.pr_poll_failed":
+        return out("system", f"Could not ask GitHub about the pull request: {d.get('error')}", "warn")
     if kind == "change.merge_failed":
         return out("human", f"Merge into {d.get('into')} failed and was rolled back; the checkout is unchanged", "bad")
     if kind.startswith("admin."):

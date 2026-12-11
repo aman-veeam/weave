@@ -48,6 +48,7 @@ MODEL_TIMEOUT_S = 600
 AGENT_RUNTIME = os.environ.get("WEAVE_AGENT_RUNTIME", "deep")
 MAX_REVIEW_ROUNDS = 3       # review loop: after this many rounds the change escalates to a human
 AGENT_MAX_STEPS = 30        # model turns per agent task
+PR_STALE_DAYS = 7           # an open GitHub PR with no activity this long gets a note and an audit event
 CHECK_TIMEOUT_S = 300
 TOOL_OUTPUT_CHARS = 12000   # tool results are cut to this before going back to the model
 

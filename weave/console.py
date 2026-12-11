@@ -20,7 +20,7 @@ TID = re.compile(r"^[0-9a-f]{16}$")
 FLOW = [("intake", "Spec Analyst"), ("await_g1", "G1 sign CIS"), ("planning", "Planner"), ("await_g2", "G2 plan"),
         ("building", "Dev + Test"), ("checking", "Checks"), ("reviewing", "Review + Validator"), ("await_g3", "G3 PR"),
         ("merged", "Merged")]
-STATUS_CLS = {"merged": "ok", "approved": "ok", "await_g1": "warn", "await_g2": "warn", "await_g3": "warn",
+STATUS_CLS = {"merged": "ok", "approved": "ok", "pr_open": "info", "await_g1": "warn", "await_g2": "warn", "await_g3": "warn",
               "escalated": "bad", "failed": "bad", "killed": "bad", "rejected": "bad"}
 
 
@@ -46,13 +46,13 @@ STATUS_LABEL = {"intake": "Spec Analyst is reading the spec", "await_g1": "Waiti
                 "planning": "Planner is drafting the plan", "await_g2": "Waiting for you: approve the plan (G2)",
                 "building": "Development + Test are working", "checking": "Running deterministic checks",
                 "reviewing": "Code Review, Validator and Security Audit are reviewing", "await_g3": "Waiting for you: approve the PR (G3)",
-                "escalated": "Needs you: agents stopped", "merged": "Merged", "approved": "Approved (merge by hand)",
+                "escalated": "Needs you: agents stopped", "merged": "Merged", "approved": "Approved (merge by hand)", "pr_open": "PR open on GitHub (merge there)",
                 "rejected": "Rejected", "failed": "Failed", "killed": "Killed"}
 YOU_NEED = {"await_g1": ("Sign the Change Intent Spec", "Check the requirements, answer open questions, then sign. "
                                                          "Nothing is built before you do."),
             "await_g2": ("Approve the plan", "Check the task list and interface contracts, then approve or send it back."),
             "await_g3": ("Approve the pull request", "Check the diff, test results, traceability and review findings. "
-                                                     "Approving merges it."),
+                                                     "Approving merges it (a GitHub cell: opens the pull request)."),
             "escalated": ("Decide what happens next", "The agents stopped and need a human: approve and merge anyway, request changes, retry or reject.")}
 
 
@@ -65,11 +65,13 @@ def status_badge(st: str) -> str:
 def dashboard():
     kill_on = db.setting("kill_all") == "1"
     intact, n, why = audit.verify()
-    rows, running, waiting = [], False, []
+    rows, running, waiting, open_prs = [], False, [], []
     for ch in db.rows("SELECT * FROM changes ORDER BY created DESC LIMIT 100"):
         running |= ch["status"] in orchestrator.RUNNING
         if ch["status"] in YOU_NEED:
             waiting.append(ch)
+        if ch["status"] == "pr_open":
+            open_prs.append(ch)
         flags = (_badge("paused", "warn") if ch["paused"] else "") + (_badge("killed", "bad") if ch["killed"] else "")
         rows.append(f'<tr><td><a href="/change/{ch["id"]}"><b>{e(ch["title"])}</b></a><br><span class="muted">{ch["id"]} · '
                     f'{e(ch["sponsor"])} · {_when(ch["created"])}</span></td><td class="small">{e(ch["cell"] or "routing")}</td>'
@@ -85,6 +87,12 @@ def dashboard():
     you_card = (f'<div class="card you" id="you"><h3>Waiting for you ({len(waiting)})</h3><table>{you}</table></div>' if waiting else
                 '<div class="card" id="you"><h3>Waiting for you</h3><p class="empty">Nothing needs a human decision right now. '
                 'Agents never pass a gate on their own: G1, G2 and G3 always wait here for you.</p></div>')
+    prs = "".join(
+        f'<tr><td><a href="/change/{ch["id"]}"><b>{e(ch["title"])}</b></a><br><span class="muted">{ch["id"]}</span></td>'
+        f'<td>{_pr_link(ch)}</td><td>{_days(ch["pr_opened_at"])}</td><td>{e(ch["pr_decision"] or "no review yet")}</td></tr>'
+        for ch in open_prs)
+    prs_card = (f'<div class="card" id="prs"><h3>Open PRs on GitHub ({len(open_prs)})</h3><table><tr><th>Change</th><th>PR</th>'
+                f'<th>Open for</th><th>Review</th></tr>{prs}</table></div>' if open_prs else "")
     agg = db.one("SELECT COUNT(*) n, SUM(status='merged') merged, COALESCE(SUM(spent),0) spent FROM changes")
     live = db.one("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]
     blocked = db.one("SELECT COUNT(*) n FROM audit WHERE kind='policy.deny' AND ts>?", (time.time() - 86400,))["n"]
@@ -117,7 +125,7 @@ def dashboard():
                 _post("/admin/kill-all/on", "Kill all agents now", "danger")) + "</td></tr></table></div>")
     table = (f'<div class="card"><h3>All changes</h3><table><tr><th>Change</th><th>Cell</th><th>Where it is</th><th>Risk</th>'
              f'<th>Round</th><th>Cost</th></tr>{"".join(rows) or "<tr><td colspan=6 class=empty>No changes yet. Submit a spec above.</td></tr>"}</table></div>')
-    return _page("Changes", banner + stats + you_card + f'<div class="cols">{form}{admin}</div>' + table, refresh=5 if running else 0)
+    return _page("Changes", banner + stats + you_card + prs_card + f'<div class="cols">{form}{admin}</div>' + table, refresh=5 if running else 0)
 
 
 @app.post("/change/new")
@@ -147,7 +155,7 @@ def _steps(ch) -> str:
     order = [s for s, _ in FLOW]
     cur = ch["status"]
     idx = order.index(cur) if cur in order else -1
-    if cur in ("approved",):
+    if cur in ("approved", "pr_open"):
         idx = order.index("await_g3") + 1
     out = []
     for i, (s, label) in enumerate(FLOW):
@@ -283,6 +291,33 @@ def _ledger_html(ch) -> str:
     return f'<table>{"".join(rows) or "<tr><td class=muted>Nothing yet.</td></tr>"}</table>'
 
 
+def _pr_link(ch) -> str:
+    return (f'<a href="{e(ch["pr_url"])}" rel="noopener noreferrer">#{ch["pr_number"]}</a>'
+            if ch["pr_url"].startswith("https://github.com/") else f'#{ch["pr_number"]}')
+
+
+def _days(since: float) -> str:
+    return f"{int((time.time() - since) // 86400)} days"
+
+
+def _pr_card(ch) -> str:
+    """The G3 panel of a GitHub cell: the review happens on GitHub, so this only shows where it stands."""
+    if not ch["pr_url"]:
+        return ""
+    if ch["status"] != "pr_open":
+        state = {"merged": "merged", "rejected": "closed without merging"}.get(ch["status"], "unknown")
+        return f'<div class="card"><b>GitHub pull request</b> {_pr_link(ch)} · {_badge(state, "ok" if state == "merged" else "info")}</div>'
+    flags = ch["pr_flags"].split(",")
+    rows = [("Pull request", _pr_link(ch)), ("Review decision", e(ch["pr_decision"] or "no review yet")),
+            ("Last reviewer", e(ch["pr_reviewer"] or "-")), ("Open for", _days(ch["pr_opened_at"])),
+            ("Flags", (_badge("conflicts with base", "bad") if "conflict" in flags else "")
+             + (_badge("stale", "warn") if "stale" in flags else "") or "none"),
+            ("Last checked", _when(ch["pr_checked_at"]) if ch["pr_checked_at"] else "not yet")]
+    return ('<div class="card"><h3>GitHub review</h3><p>Approval (G3) and merge happen on GitHub, not here. '
+            'Close the PR there to reject the change.</p><table class="kv">'
+            + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table></div>")
+
+
 @app.get("/change/{cid}", response_class=HTMLResponse)
 def change_page(cid: str):
     ch = _change(cid)
@@ -293,11 +328,11 @@ def change_page(cid: str):
     if ch["paused"]:
         banner += '<div class="banner warn">Paused by an admin. Agents wait before their next model call.</div>'
     ctl = [_post(f"/change/{cid}/{'resume' if ch['paused'] else 'pause'}", "Resume" if ch["paused"] else "Pause")]
-    if st not in ("merged", "rejected", "killed"):
+    if st not in ("merged", "rejected", "killed", "pr_open"):
         ctl.append(_post(f"/change/{cid}/kill", "Kill", "danger"))
     if st in ("escalated", "failed", "killed"):
         ctl.append(_post(f"/change/{cid}/retry", "Retry from last safe step"))
-    if st not in ("merged", "rejected"):
+    if st not in ("merged", "rejected", "pr_open"):
         ctl.append(_post(f"/change/{cid}/reject", "Reject change", "danger"))
     gate = ""
     comment = '<textarea name="comment" placeholder="Comment (optional)"></textarea>'
@@ -318,14 +353,18 @@ def change_page(cid: str):
                                                      '<textarea name="comment" required placeholder="What should change in the plan?"></textarea>')
                 + "</div>")
     elif st == "await_g3" or (st == "escalated" and ch["worktree"]):
+        on_github = bool(cells.all_cells().get(ch["cell"], {}).get("url"))  # only an escalation can be here on a GitHub cell
+        verb = "Approve and open GitHub PR" if on_github else "Approve and merge"
+        pr_note = ('<p>Approving pushes the branch <b>' + e(ch["branch"]) + '</b> to GitHub and opens a pull request. '
+                   'Nothing is merged here: someone merges it on GitHub.</p>') if on_github else ""
         if st == "await_g3":
-            approve = _post(f"/change/{cid}/g3/approve", "Approve and merge", "primary", comment)
+            approve = pr_note + _post(f"/change/{cid}/g3/approve", verb, "primary", comment)
         else:
             open_items = orchestrator.unresolved(ch)
             items = "".join(f"<li>{e(x)}</li>" for x in open_items) or "<li>Nothing recorded as open in this round.</li>"
             approve = (f'<h4>Approve anyway and merge</h4><p>You accept the branch as it is. This overrides what the '
                        f'agents could not resolve in round {ch["round"] + 1}:</p><div class="banner warn"><ul>{items}</ul></div>'
-                       + _post(f"/change/{cid}/escalation/approve", "Approve and merge", "primary",
+                       + pr_note + _post(f"/change/{cid}/escalation/approve", verb, "primary",
                                '<textarea name="comment" required placeholder="Why is it OK to merge despite this? (recorded in the audit trail)"></textarea>'))
         gate = (f'<div class="card you"><h3>{"G3: approve the pull request" if st == "await_g3" else "Escalated: the agents stopped"}</h3>'
                 + approve
@@ -356,7 +395,7 @@ def change_page(cid: str):
     head = (f'<h2>{e(ch["title"])}</h2><p class="muted">{cid} · cell {e(ch["cell"] or "routing")} · sponsor {e(ch["sponsor"])} · '
             f'{_money(ch["spent"])} of {_money(ch["budget"])} · {ch["tokens"]} tokens · '
             f'{"agents working" if active else "idle"} · <a href="/change/{cid}/flow">live flow</a> · <a href="/audit?change={cid}">audit trail</a></p>')
-    body = (head + _steps(ch) + banner + f'<p>{" ".join(ctl)}</p>' + gate + flow_pages.flow_card(ch) + rag_pages.change_card(ch)
+    body = (head + _steps(ch) + banner + _pr_card(ch) + f'<p>{" ".join(ctl)}</p>' + gate + flow_pages.flow_card(ch) + rag_pages.change_card(ch)
             + f'<div class="card"><details {"open" if st == "await_g1" else ""}><summary><b>Change Intent Spec</b></summary>{_cis_html(ch)}</details></div>'
             + f'<div class="card"><details {"open" if st in ("await_g2", "await_g1") else ""}><summary><b>Plan (task DAG)</b></summary>{_plan_html(ch)}</details></div>'
             + (f'<div class="card"><details><summary><b>Evidence</b></summary>{_evidence_html(ch)}</details></div>' if st not in ("await_g3", "escalated") and ch["worktree"] else "")

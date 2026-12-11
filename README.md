@@ -13,7 +13,9 @@ spec (.md/.docx/.pdf/.txt or pasted Jira/Confluence text)
   -> deterministic checks (tests, secret scan, write scope, dependency files) - fail fast, no LLM tokens
   -> Code Review || Requirements Validator (traceability matrix, verdict per requirement) || Security Audit
        blocking finding -> back to Development (max 3 rounds) -> else escalate to a human
-  -> G3: human approves -> merge with WEAVE-Change / WEAVE-CIS / Approved-by trailers -> code graph rebuilt
+  -> G3: cells on GitHub (a `url`): WEAVE opens a pull request, and the approval and merge are the PR review on GitHub
+       cells with no url: human approves -> merge with WEAVE-Change / WEAVE-CIS / Approved-by trailers
+  -> code graph rebuilt after the merge
 ```
 
 Low-risk changes take the fast lane: G1 and G2 become one approval.
@@ -98,7 +100,7 @@ Agents can only *stop* at a gate. Only a human, clicking in the console, can pas
 |---|---|---|
 | G1 sign the spec | Sign the CIS (freezes scope), lower the autonomy ceiling, or answer questions and redraft | start planning or building |
 | G2 approve the plan | Approve the task DAG and contracts, or send it back with feedback | write code |
-| G3 approve the PR | Approve and merge, or request changes (goes back to Development) | merge |
+| G3 approve the PR | For repos on GitHub, G3 is the GitHub PR review: WEAVE opens the PR when the checks and reviewers pass, and approving and merging happen there (a review asking for changes starts a new round). For cells without a `url`: approve and merge in the console, or request changes | merge |
 | Escalation | Retry, request changes, or reject when agents stop (3 failed rounds, budget, errors) | continue on their own |
 | Any time | Pause, kill, retry one change; global kill switch | override any of these |
 
@@ -182,7 +184,10 @@ and `/trace/<id>` for the exact system prompt, messages and completion.
   `%LOCALAPPDATA%\weave-keys`).
 - **Model output** is normalised at the boundary (`weave/cell/schema.py`). Agent-authored text passed to other
   agents is wrapped as untrusted data, and envelope tags and chat-turn markers cannot be forged.
-- **Gates** are serialised. A G3 merge conflict aborts cleanly. A restart does not re-run finished agent tasks.
+- **Gates** are serialised. A G3 merge conflict aborts cleanly. On a GitHub cell, WEAVE pushes only the
+  `weave/<id>` branch (never forced, never main) and opens a PR with `gh` after the secret scan and reviewers pass; the
+  clones' push guard stays on. A watcher reads the PR (merged, closed, changes requested), polling less often as it
+  gets older, and keeps its state in the database so a restart loses nothing. A restart does not re-run finished agent tasks.
   A retry keeps the reason it stopped.
 - **Console:** single-use login link, host allowlist, CSRF on every POST, a strict CSP with no JavaScript, and
   every value escaped. Design-doc approvals and quarantines are audited.
