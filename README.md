@@ -76,7 +76,7 @@ Maintenance: `python -m weave verify` (audit chain plus doc histories), `python 
 |---|---|
 | Intake, CIS, sentence anchors, grounding, blast radius, risk class | `weave/cell/intake.py` |
 | Policy engine (deny by default, autonomy L0-L5, write scope, data class, kill switch) | `policy.toml`, `weave/control/policy.py` |
-| AI gateway (budget, pause/kill, secret redaction in and out, injection flags, tiers, traces) | `weave/control/gateway.py` |
+| AI gateway (budget, pause/kill, secret and PII redaction, injection flags, grounding and scope checks, tier router, traces) | `weave/control/gateway.py`, `guards.py`, `router.py` |
 | Tamper-evident audit (hash chain, every tool call logged *before* it runs) | `weave/control/audit.py`, `/audit` |
 | Cells (workload x platform: repo, scopes, checks, max autonomy) | `cells.toml`, `weave/cell/cells.py` |
 | Orchestrator + Planner, gates G1-G3, review loop, escalation, retry | `weave/cell/orchestrator.py` |
@@ -142,7 +142,7 @@ path traversal, SSRF, weak crypto and risky dependencies, and reports each findi
 severity. A critical or high finding blocks G3 and goes back to Development and Test as feedback for the next round.
 
 **Guardrails.** Input: secrets redacted before any model call (AWS, GitHub, Slack, private keys, credential-like
-values) and injection patterns flagged; the spec goes to a quarantined extractor with no tools, wrapped as
+values) and PII (emails, phones, cards, SSN, Aadhaar, PAN, IBAN) and injection patterns flagged; the spec goes to a quarantined extractor with no tools, wrapped as
 untrusted data; every CIS field must cite a real sentence id or it is marked untraced. Tool results are wrapped
 as untrusted data. Output: secrets redacted from completions, JSON schema checked with a feedback retry (max 3),
 and the finish report must carry required keys. Actions: the policy engine decides every tool call.
@@ -153,8 +153,11 @@ dependency-file block, and an empty-change check. Any failure goes straight back
 and no LLM review tokens are spent.
 
 **AI gateway** (`weave/control/gateway.py`). One `call()` for every model call: kill/pause wait, budget check,
-redaction, tier routing, backend call, output redaction, then a trace row (full prompt and completion) plus a
-`model.call` audit event (prompt SHA-256, tokens, cost, guardrail verdicts, run id).
+secret and PII redaction, tier routing, backend call, output redaction, then a trace row (full prompt and
+completion) plus a `model.call` audit event (prompt SHA-256, tokens, cost, guardrail verdicts, run id). JSON calls
+also check that findings point at real files and lines (ungrounded ones are marked, never hidden) and that writer
+reports stay in scope, and a router starts on the cheapest tier (`[router]` in `policy.toml`) and escalates to a
+stronger model on repeated schema failure, refusal or low confidence.
 
 **Audit and review.** `/audit` shows the hash-chained log and verifies the whole chain on every load; `python -m
 weave verify` does the same from the CLI. Per change: the run ledger (handoffs, reviews, checks, gates), the diff,

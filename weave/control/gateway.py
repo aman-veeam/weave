@@ -1,7 +1,8 @@
 """AI gateway: the single path for every model call.
 
-kill/pause check -> budget check -> input guardrails (secret redaction, injection flags) -> route to a model tier
--> backend -> output guardrails (secret scan) -> trace + audit. Callers never talk to a model directly.
+kill/pause check -> budget check -> input guardrails (secret and PII redaction, injection flags) -> route to a model
+tier -> backend -> output guardrails (secret scan; grounding and scope for JSON reports) -> trace + audit. Callers
+never talk to a model directly.
 """
 import hashlib
 import json
@@ -9,12 +10,13 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
 from .. import config, db
 from ..knowledge import checks
-from . import audit, policy
+from . import audit, guards, policy, router
 
 
 class GatewayError(Exception):
@@ -285,6 +287,9 @@ def _admit(change_id: str, tier: str) -> str:
     return config.MODEL_TIERS[tier]
 
 
+_last = threading.local()  # this thread's latest trace id, so call_json can add output verdicts to its row
+
+
 def _record(change_id, agent, model, tier, run_id, system, prompt_json, completion, tin, tout, cost, verdicts):
     """Trace row, run and change spend, and the model.call audit entry."""
     tid = uuid.uuid4().hex[:16]
@@ -297,6 +302,7 @@ def _record(change_id, agent, model, tier, run_id, system, prompt_json, completi
             c.execute("UPDATE runs SET tokens=tokens+?, cost=cost+?, model=? WHERE id=?", (tin + tout, cost, model, run_id))
         c.execute("UPDATE changes SET spent=spent+?, tokens=tokens+?, updated=? WHERE id=?",
                   (cost, tin + tout, time.time(), change_id))
+    _last.trace = tid
     audit.record(agent, "model.call", change_id, model=model, backend=config.BACKEND, trace=tid, run=run_id, tier=tier,
                  prompt_sha256=hashlib.sha256((system + prompt_json).encode()).hexdigest(),
                  tokens_in=tin, tokens_out=tout, cost=round(cost, 6), guardrails=verdicts)
@@ -304,15 +310,19 @@ def _record(change_id, agent, model, tier, run_id, system, prompt_json, completi
 
 def call(change_id: str, agent: str, system: str, messages: list[dict], tier: str = "default", run_id: str = "") -> str:
     model = _admit(change_id, tier)
-    verdicts = {}
+    verdicts, pii = {}, {}
     system, red = redact(system)
+    system = guards.redact_pii(system, pii)
     clean = []
     for m in messages:
         text, r = redact(m["content"])
+        text = guards.redact_pii(text, pii)
         red += r
         clean.append({"role": m["role"], "content": text})  # only role and content ever leave the process
     if red:
         verdicts["input_secrets_redacted"] = sorted(set(red))
+    if pii:
+        verdicts["input_pii_redacted"] = dict(sorted(pii.items()))
     inj = injection_flags(clean[-1]["content"]) if clean else 0
     if inj:
         verdicts["input_injection_patterns"] = inj  # content is wrapped as untrusted data; flagged, not blocked
@@ -330,16 +340,18 @@ def call(change_id: str, agent: str, system: str, messages: list[dict], tier: st
 _STRUCTURAL = frozenset({"type", "id", "tool_use_id", "name", "cache_control", "is_error"})
 
 
-def _redact_tree(v, found: list):
-    """redact() over every string in Anthropic content blocks, tool inputs included; ids and types stay as they are."""
+def _redact_tree(v, found: list, pii: dict | None = None):
+    """redact() and PII redaction over every string in Anthropic content blocks, tool inputs included; ids and types
+    stay as they are. `pii` collects per-type counts."""
+    pii = {} if pii is None else pii
     if isinstance(v, str):
         text, r = redact(v)
         found += r
-        return text
+        return guards.redact_pii(text, pii)
     if isinstance(v, list):
-        return [_redact_tree(x, found) for x in v]
+        return [_redact_tree(x, found, pii) for x in v]
     if isinstance(v, dict):
-        return {k: x if k in _STRUCTURAL else _redact_tree(x, found) for k, x in v.items()}
+        return {k: x if k in _STRUCTURAL else _redact_tree(x, found, pii) for k, x in v.items()}
     return v
 
 
@@ -353,20 +365,37 @@ def _texts(v) -> str:
     return ""
 
 
-def call_tools(change_id: str, agent: str, system: str, messages: list[dict], tools: list[dict], tier: str = "default",
-               run_id: str = "", tool_choice: dict | None = None) -> list[dict]:
+def call_tools(change_id: str, agent: str, system: str, messages: list[dict], tools: list[dict],
+               tier: str | None = "default", run_id: str = "", tool_choice: dict | None = None) -> list[dict]:
     """call() for tool use: the same kill/pause, budget, redaction, trace and audit, with Anthropic-format
-    messages whose content may be blocks (text, tool_use, tool_result). Returns the reply's content blocks."""
+    messages whose content may be blocks (text, tool_use, tool_result). Returns the reply's content blocks.
+    The router picks the tier as for call_json (tier is a floor) and retries the step one rung up when the backend
+    refuses or never produces valid tool calls."""
+    tiers = router.plan(agent, tier, run_id)
+    for i, t in enumerate(tiers):
+        nxt = tiers[i + 1] if i + 1 < len(tiers) else None
+        try:
+            return _call_tools_once(change_id, agent, system, messages, tools, t, run_id, tool_choice)
+        except GatewayError as e:
+            reason = "tool_protocol" if isinstance(e, ToolProtocolError) else "refusal" if router.is_refusal(e) else ""
+            if not (nxt and reason and router.escalate(change_id, agent, t, nxt, reason, run_id)):
+                raise
+
+
+def _call_tools_once(change_id, agent, system, messages, tools, tier, run_id, tool_choice) -> list[dict]:
     backend = TOOL_BACKENDS.get(config.BACKEND)
     if backend is None:
         raise GatewayError(f"the {config.BACKEND} backend has no tool calling; use WEAVE_BACKEND=anthropic or claude-cli")
     model = _admit(change_id, tier)
-    verdicts, red = {}, []
+    verdicts, red, pii = {}, [], {}
     system, r = redact(system)
     red += r
-    clean = [{"role": m["role"], "content": _redact_tree(m["content"], red)} for m in messages]
+    system = guards.redact_pii(system, pii)
+    clean = [{"role": m["role"], "content": _redact_tree(m["content"], red, pii)} for m in messages]
     if red:
         verdicts["input_secrets_redacted"] = sorted(set(red))
+    if pii:
+        verdicts["input_pii_redacted"] = dict(sorted(pii.items()))
     inj = injection_flags(_texts(clean[-1]["content"])) if clean else 0
     if inj:
         verdicts["input_injection_patterns"] = inj  # tool results arrive as tool_result blocks; flagged, not blocked
@@ -408,20 +437,48 @@ def parse_json(text: str):
     return objs[-1]
 
 
-def call_json(change_id, agent, system, messages, tier="default", required=(), attempts=3, run_id="") -> dict:
-    """call() and parse a JSON object; schema failures are retried with the error fed back (output guardrail)."""
+def _add_verdicts(trace_id: str, verdicts: dict):
+    row = db.one("SELECT guardrails FROM traces WHERE id=?", (trace_id,))
+    if row:
+        db.run("UPDATE traces SET guardrails=? WHERE id=?", (db.dumps({**json.loads(row["guardrails"]), **verdicts}), trace_id))
+
+
+def call_json(change_id, agent, system, messages, tier=None, required=(), attempts=3, run_id="") -> dict:
+    """call() and parse a JSON object (output guardrail: schema retry with the error fed back, then grounding and
+    scope checks on the result). The router picks the model tier: it starts at the higher of the agent's policy tier
+    and `tier`, and climbs when a tier keeps failing, refuses, or reports low confidence (see router.py)."""
     msgs = list(messages)
-    for i in range(attempts):
-        text = call(change_id, agent, system, msgs, tier, run_id)
-        try:
-            obj = parse_json(text)
-            missing = [k for k in required if k not in obj]
-            if missing:
-                raise ValueError(f"missing keys: {', '.join(missing)}")
+    tiers = router.plan(agent, tier, run_id)
+    for i, t in enumerate(tiers):
+        nxt = tiers[i + 1] if i + 1 < len(tiers) else None
+        failed = 0
+        while failed < attempts:
+            _last.trace = None
+            try:
+                text = call(change_id, agent, system, msgs, t, run_id)
+            except GatewayError as e:
+                if nxt and router.is_refusal(e) and router.escalate(change_id, agent, t, nxt, "refusal", run_id):
+                    break
+                raise
+            try:
+                obj = parse_json(text)
+                missing = [k for k in required if k not in obj]
+                if missing:
+                    raise ValueError(f"missing keys: {', '.join(missing)}")
+            except ValueError as e:
+                failed += 1
+                audit.record("gateway", "guardrail.schema_retry", change_id, agent=agent, error=str(e), attempt=failed, tier=t)
+                msgs = msgs + [{"role": "assistant", "content": text[:4000]},
+                               {"role": "user", "content": f"Your reply was rejected by the output check: {e}. "
+                                                           "Reply again with exactly one valid JSON object and nothing else."}]
+                if nxt and failed >= router.escalate_after() and router.escalate(change_id, agent, t, nxt, "schema", run_id):
+                    break
+                continue
+            if nxt and router.low_confidence(obj) and router.escalate(change_id, agent, t, nxt, "low_confidence", run_id):
+                break
+            verdicts = guards.check_output(change_id, agent, obj)
+            if verdicts and getattr(_last, "trace", None):
+                _add_verdicts(_last.trace, verdicts)
             return obj
-        except ValueError as e:
-            audit.record("gateway", "guardrail.schema_retry", change_id, agent=agent, error=str(e), attempt=i + 1)
-            msgs = msgs + [{"role": "assistant", "content": text[:4000]},
-                           {"role": "user", "content": f"Your reply was rejected by the output check: {e}. "
-                                                       "Reply again with exactly one valid JSON object and nothing else."}]
-    raise GatewayError(f"{agent} did not return valid JSON after {attempts} attempts")
+        else:
+            raise GatewayError(f"{agent} did not return valid JSON after {failed} attempts")

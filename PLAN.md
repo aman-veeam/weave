@@ -284,9 +284,13 @@ The only path to a model. `gateway.call()` runs these steps:
 1. Wait while the change is paused; stop if killed.
 2. Budget check: raise `BudgetExceeded` when `spent >= budget`. Budgets are checked before each call, so two
    parallel agents can overshoot by one call each.
-3. **Input guardrails:** redact secrets in the system prompt and every message; count injection patterns in the
-   newest message (flagged, not blocked, because the content is already wrapped as data).
+3. **Input guardrails:** redact secrets and PII (`control/guards.py`) in the system prompt and every message; count
+   injection patterns in the newest message (flagged, not blocked, because the content is already wrapped as data).
+   PII becomes `[REDACTED PII:<type>]` for email, phone, payment card (Luhn), US SSN, Aadhaar (Verhoeff), PAN and
+   IBAN (mod 97); placeholder domains (example.com, `.test`, localhost) and noreply addresses are left alone, and
+   per-type counts go in the verdicts as `input_pii_redacted`. `call_tools` does the same for every content block.
 4. Pick the model from the tier: small `claude-haiku-5-5`, default `claude-sonnet-5-5`, high `claude-opus-5-5`.
+   `call_json` chooses the tier through the router (below); `call` and `call_tools` use the tier they are given.
 5. Call the backend.
 6. **Output guardrails:** redact secrets from the reply.
 7. Store a trace row (full prompt and completion), update the change's spend and the agent run's tokens, and write
@@ -294,7 +298,24 @@ The only path to a model. `gateway.call()` runs these steps:
 
 `call_json()` adds a schema guardrail: parse the reply as JSON (the **last** valid object, because models sometimes
 send a draft and then a correction), check required keys, and if that fails retry up to 3 times with the error fed
-back.
+back. Then two output guards run on the parsed object (`guards.check_output`):
+- **Grounding:** every finding or citation with a `file` (and optional `line`) must exist in the change's worktree
+  (the cell repo before there is one), with the line inside the file. Failures are kept and marked
+  `"ungrounded": true`, never dropped, so an ungrounded blocker still blocks. Verdict `output_grounding` and audit
+  event `guardrail.output` carry the counts.
+- **Scope:** a Development or Test report that lists files outside its write scope in `cells.toml`, or on the policy
+  deny or restricted lists, gets verdict `output_scope_violations` and an audit event. The policy engine already
+  blocks those writes; this catches a report that claims them.
+
+**Router** (`control/router.py`, `[router]` in `policy.toml`). `call_json` starts on the cheapest tier the policy
+allows for the agent (`[router.start]`: Spec Analyst and Broadcast `small`, everything else `default`) and climbs the
+ladder small, default, high. The start tier is the higher of the policy tier and the caller's `tier`, so the caller's
+tier is a floor: critical-risk planning asks for `high` and stays on `high`. A caller that passes no tier (the Spec
+Analyst) takes the policy tier alone. It moves up one tier when a tier fails `escalate_after` (2) schema attempts,
+when the backend refuses ("declined"), or when the reply's top-level `confidence` is below `min_confidence` (0.5).
+The top tier fails as before. It does not move up when the change has less than `min_budget_to_escalate_usd` left.
+Each move is a `router.escalate` audit event (agent, from, to, reason); the trace and `model.call` audit rows show
+the tier actually used.
 
 Backends (`config.BACKEND`, override with `WEAVE_BACKEND`):
 - `claude-cli`: `claude -p --tools "" --setting-sources "" --strict-mcp-config --no-session-persistence` in an empty
@@ -307,8 +328,10 @@ Backends (`config.BACKEND`, override with `WEAVE_BACKEND`):
 | Where | Guardrail | Code |
 |---|---|---|
 | Spec input | quarantined extractor (no tools), sentence tracing, injection warning | `intake.py` |
-| Every model call | secret redaction in and out; injection patterns flagged | `gateway.redact`, `checks.SECRETS/INJECTION` |
+| Every model call | secret redaction in and out; PII redaction in; injection patterns flagged | `gateway.redact`, `guards.redact_pii`, `checks.SECRETS/INJECTION` |
 | Every model reply | JSON schema check with feedback retry; strict shape coercion | `call_json`, `schema.py` |
+| Every JSON reply | findings and citations grounded in real files and lines; writer reports inside write scope | `guards.check_output` |
+| JSON model calls | cheapest tier first, escalation on failure, refusal or low confidence | `router.py`, `[router]` |
 | Tool results and agent text | wrapped as untrusted data; envelope tags cannot be forged (`<` becomes `&lt;`) | `agents.neutralize/wrap` |
 | Every tool call | policy engine | `policy.check` |
 | Code execution | Docker sandbox on a clean snapshot | `workspace.run_in_cell` |
@@ -552,7 +575,8 @@ Migrations: `db.MIGRATIONS` adds columns with `ALTER TABLE` and ignores "already
 ### `policy.toml`
 
 `[autonomy]` tool levels, `[agents.<name>]` max level and tool list, `[risk.<class>]` ceiling, budget, plan tier and
-fast lane, `[paths]` deny, restricted and dependency files. Change it by reviewed PR only; it is reloaded when the
+fast lane, `[router]` tier ladder, per-agent start tier and escalation limits, `[paths]` deny, restricted and
+dependency files. Change it by reviewed PR only; it is reloaded when the
 file changes.
 
 ### Environment variables

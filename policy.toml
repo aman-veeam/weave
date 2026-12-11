@@ -1,6 +1,6 @@
 # WEAVE policy. Deny by default: an agent may only use a tool listed here, at or below its effective autonomy.
 # Effective autonomy = min(agent max_level, CIS ceiling, cell max_level). Change this file by reviewed PR only.
-version = "2026-12-10.2"
+version = "2026-12-11.1"
 
 # Minimum autonomy level each tool needs. L0 observe, L1 suggest, L2 draft, L3 act in sandbox, L4/L5 off in v1.
 [autonomy]
@@ -73,6 +73,24 @@ plan_tier = "default"
 ceiling = 2
 budget_usd = 20.0
 plan_tier = "high"
+
+# Model router: each agent starts on the cheapest tier listed here and climbs the ladder only when a tier fails.
+# A caller's own tier is a floor ("high" for critical-risk planning is never lowered). See weave/control/router.py.
+[router]
+ladder = ["small", "default", "high"]
+escalate_after = 2                  # failed schema attempts on a tier before moving up
+min_confidence = 0.5                # a reply reporting less than this moves up too
+min_budget_to_escalate_usd = 0.25   # do not move up when the change has less than this left
+
+[router.start]
+spec_analyst = "small"
+broadcast = "small"
+planner = "default"
+development = "default"
+test = "default"
+review = "default"
+validator = "default"
+security = "default"
 
 [paths]
 deny = [".git", ".git/**", "**/.git", "**/.git/**", "**/.gitmodules", "**/.gitignore", "**/.gitattributes", ".github/**", "**/.env", "**/*.pem", "**/*.key", "**/id_rsa*", "**/.weave/**"]
