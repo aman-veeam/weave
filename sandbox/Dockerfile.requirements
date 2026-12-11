@@ -1,0 +1,10 @@
+# Sandbox for a cell whose tests need third-party packages. Build it with the cell's clone as the context, so the
+# packages are installed at build time (the sandbox has no network when it runs):
+#   docker build -t weave-sandbox:<cell id> -f sandbox/Dockerfile.requirements <clone dir>
+# Same rules as sandbox/Dockerfile: no host access except the worktree mounted at /work, an unprivileged user.
+FROM python:3.12-slim
+COPY requirements*.txt /tmp/req/
+RUN pip install --no-cache-dir -r /tmp/req/requirements-dev.txt pytest \
+    && rm -rf /tmp/req && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin weave
+USER 10001
+WORKDIR /work

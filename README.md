@@ -20,6 +20,18 @@ spec (.md/.docx/.pdf/.txt or pasted Jira/Confluence text)
 
 Low-risk changes take the fast lane: G1 and G2 become one approval.
 
+## Run it on the RW-WEAVE-PROD-TEST repos
+
+```powershell
+.\scripts\run-weave.ps1 -Setup   # first time: sandbox images, clone auth-service and data-pipeline, code graphs, design docs, RAG index
+.\scripts\run-weave.ps1          # every day: Postgres, migrations, console (open the printed link once)
+```
+
+It uses the live cells in `cells.rw-weave.toml` (`WEAVE_CELLS`); `-Ingest` re-indexes the repos first and `-Opa`
+switches to the OPA policy engine. A cell whose tests need packages gets its own sandbox image
+(`sandbox/Dockerfile.requirements`), because the sandbox has no network at run time. G3 for these cells is the pull
+request review on GitHub.
+
 ## Run the demo
 
 ```powershell
