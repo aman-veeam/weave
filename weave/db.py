@@ -56,7 +56,17 @@ CREATE INDEX IF NOT EXISTS inbox_run ON inbox(run_id, id);
 # Columns added after the first release; ALTER fails harmlessly when they already exist.
 MIGRATIONS = ["ALTER TABLE traces ADD COLUMN run_id TEXT NOT NULL DEFAULT ''",
               "ALTER TABLE nodes ADD COLUMN sig TEXT NOT NULL DEFAULT ''",
-              "ALTER TABLE audit ADD COLUMN mac TEXT NOT NULL DEFAULT ''"]
+              "ALTER TABLE audit ADD COLUMN mac TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE changes ADD COLUMN pr_url TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE changes ADD COLUMN pr_number INTEGER NOT NULL DEFAULT 0",
+              # the PR watcher's state: everything it needs to survive a restart (see orchestrator.poll_pr)
+              "ALTER TABLE changes ADD COLUMN pr_opened_at REAL NOT NULL DEFAULT 0",
+              "ALTER TABLE changes ADD COLUMN pr_checked_at REAL NOT NULL DEFAULT 0",
+              "ALTER TABLE changes ADD COLUMN pr_activity_at REAL NOT NULL DEFAULT 0",
+              "ALTER TABLE changes ADD COLUMN pr_last_review_at TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE changes ADD COLUMN pr_decision TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE changes ADD COLUMN pr_reviewer TEXT NOT NULL DEFAULT ''",
+              "ALTER TABLE changes ADD COLUMN pr_flags TEXT NOT NULL DEFAULT ''"]
 
 _ready = False
 

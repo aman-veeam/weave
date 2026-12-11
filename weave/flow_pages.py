@@ -80,7 +80,7 @@ LOOP_EDGES = {("gate_g1", "intake"), ("gate_g2", "plan"), ("check", "next_round"
 
 STATUS_NODES = {"intake": ["intake"], "planning": ["plan"], "building": ["dev", "test"], "checking": ["check"],
                 "reviewing": ["review", "security", "validate"], "await_g1": ["gate_g1"], "await_g2": ["gate_g2"],
-                "await_g3": ["gate_g3"], "escalated": ["escalate"], "merged": ["end"], "approved": ["end"]}
+                "await_g3": ["gate_g3"], "escalated": ["escalate"], "merged": ["end"], "approved": ["end"], "pr_open": ["end"]}
 AGENT_NODE = {"development": "dev", "test": "test", "review": "review", "validator": "validate", "security": "security"}
 
 DOING = {
@@ -189,7 +189,7 @@ def state(ch: dict) -> dict:
         nodes[n] = "skip"
     path = [n for n in ORDER if n not in skipped]
     first = min((path.index(n) for n in now if n in path), default=len(path))
-    if st in ("merged", "approved"):
+    if st in ("merged", "approved", "pr_open"):
         first = len(path)
     for n in path[:first]:
         nodes[n] = "done"
@@ -200,7 +200,7 @@ def state(ch: dict) -> dict:
                     nodes[n] = "done"
     if ch["round"] > 0:
         nodes["next_round"] = "done"
-    if st in ("merged", "approved"):
+    if st in ("merged", "approved", "pr_open"):
         nodes["end"] = "done"
         if any(g["data"].get("gate") == "ESCALATION" for g in orchestrator.ledger(cid, "gate")):
             nodes["gate_g3"], nodes["escalate"] = "skip", "done"  # a human approved the escalation instead of G3
@@ -268,7 +268,7 @@ def svg(ch: dict, s: dict) -> str:
             out.append(f'<path class="fl-ed fl-ed-{cls}" d="{d}"{arrow}/>')
         if lab:
             out.append(f'<text class="fl-el fl-el-{cls}" x="{lab[0]}" y="{lab[1]}" text-anchor="{lab[3]}">{e(lab[2])}</text>')
-    end_label = {"rejected": "Rejected", "approved": "Approved"}.get(ch["status"], "Merged")
+    end_label = {"rejected": "Rejected", "approved": "Approved", "pr_open": "PR open"}.get(ch["status"], "Merged")
     from .rag_pages import rag_nodes
     rag = rag_nodes()
     for n in sorted(NODES, key=lambda k: (NODES[k][1], NODES[k][0])):  # back to front

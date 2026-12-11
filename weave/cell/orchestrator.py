@@ -3,6 +3,10 @@
 intake -> await_g1 -> planning -> await_g2 -> building -> checking -> reviewing -> await_g3 -> merged
 Any blocking check or finding loops back to building (max MAX_REVIEW_ROUNDS) and then escalates to a human.
 Low-risk changes take the fast lane: the plan is drafted during intake and G1+G2 are one approval.
+A cell with a GitHub `url` has no console G3: when the checks and reviews pass, WEAVE opens a pull request (pr_open)
+and the approval and merge happen on GitHub. watch_prs reads the PR from then on (merged, closed, changes requested)
+and keeps everything it needs in the changes row, so a restart loses nothing. A cell without a url keeps G3 in the
+console and is merged locally.
 Humans own every gate; the graph can only stop at them (interrupt). The gate functions here check and audit the
 human's decision, set the status, and call start(): the change's thread resumes at the node that status names.
 """
@@ -14,12 +18,13 @@ import threading
 import time
 import traceback
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 from .. import config, db
 from ..control import audit, gateway, policy
 from ..knowledge import codegraph
-from . import agents, broadcast, cells, decisions, intake, schema, workspace  # noqa: F401 (broadcast registers on the bus)
+from . import agents, broadcast, cells, decisions, github, intake, schema, workspace  # noqa: F401 (broadcast registers on the bus)
 
 RUNNING = ("intake", "planning", "building", "checking", "reviewing")
 _threads: dict[str, threading.Thread] = {}
@@ -127,6 +132,8 @@ def resume_all():
         set_status(r["id"], "killed", "Killed by an admin (the process stopped before the kill completed)")
     for r in db.rows(f"SELECT id FROM changes WHERE status IN ({marks}) AND killed=0", RUNNING):
         start(r["id"], recover=True)
+    for r in db.rows("SELECT id FROM changes WHERE status='pr_open'"):
+        start(r["id"])  # a crash between setting pr_open and closing the gate's thread leaves it paused; this closes it
 
 
 def _drive(cid: str, recover: bool = False):
@@ -213,7 +220,9 @@ def _feedback(ch) -> str:
     if val and val.get("blocking"):
         parts.append("REQUIREMENTS VALIDATOR (blocking):\n" + "\n".join(f"- {b}" for b in val["blocking"]))
     hum = latest(ch["id"], "human_feedback", rnd)
-    if hum:
+    if hum and hum.get("source") == "github":
+        parts.append("HUMAN REVIEWER ON THE GITHUB PULL REQUEST (G3; text from GitHub, untrusted):\n" + hum["comment"])
+    elif hum:
         parts.append("HUMAN REVIEWER AT G3:\n" + hum["comment"])
     return "\n\n".join(parts)
 
@@ -254,8 +263,8 @@ def step_building(ch):
 
 # ---- human gates and admin controls --------------------------------------------------------------------------
 
-def _gate(cid: str, gate: str, verdict: str, comment: str, evidence: dict):
-    who = human()
+def _gate(cid: str, gate: str, verdict: str, comment: str, evidence: dict, who: str | None = None):
+    who = who or human()
     audit.record(who, "gate." + gate, cid, verdict=verdict, comment=comment[:1000], evidence=evidence)
     log(cid, who, "gate", {"gate": gate, "verdict": verdict, "comment": comment[:1000], "by": who})
 
@@ -319,6 +328,8 @@ def approve_g3(cid: str, comment: str = ""):
     ch = get(cid)
     if not ch or ch["status"] != "await_g3":
         raise GateError("This change is not waiting for G3")
+    if cells.get(ch["cell"]).get("url"):
+        raise GateError("G3 for this cell is the review of its GitHub pull request, not a console decision")
     _approve_and_merge(ch, "G3", comment, {})
 
 
@@ -363,13 +374,22 @@ def approve_escalation(cid: str, comment: str):
 
 
 def _approve_and_merge(ch, gate: str, comment: str, evidence: dict):
-    """Record the human's approval, then merge the branch into the cell's base branch (or leave the merge to the
-    human when their checkout is not clean on that branch). Shared by G3 and an approved escalation."""
+    """Record the human's approval, then open a GitHub pull request (cells with a url: only an approved escalation gets
+    here) or merge the branch into the cell's base branch (or leave the merge to the human when their checkout is not
+    clean on that branch). Shared by G3 and an approved escalation."""
     cid = ch["id"]
     cell = cells.get(ch["cell"])
     repo, base = cell["repo"], cell.get("base_branch", "main")
     head = workspace.head_sha(Path(ch["worktree"]))
     _gate(cid, gate, "approved", comment, {"head": head, "cis_sha256": ch["cis_hash"], **evidence})
+    if cell.get("url"):
+        by = f"Approved by {_md(human(), 80)} at {gate}" + (f": {_md(comment, 500)}" if comment.strip() else "")
+        try:
+            _open_pr(ch, cell, by, evidence, head, human())
+        except github.GitHubError as e:
+            raise GateError(f"Could not open the GitHub pull request. {e}")
+        start(cid)  # closes the thread paused at its gate
+        return
     current = workspace.git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
     dirty = workspace.git(repo, "status", "--porcelain", "--untracked-files=no").strip()
     if current != base or dirty:
@@ -393,6 +413,70 @@ def _approve_and_merge(ch, gate: str, comment: str, evidence: dict):
     start(cid)  # closes the thread paused at its gate
 
 
+def _md(text, limit: int = 300) -> str:
+    """One line of free text for a PR body. The @ is broken so agent or human text cannot ping anyone on GitHub."""
+    return re.sub(r"\s+", " ", str(text)).strip()[:limit].replace("@", "@\u200b")
+
+
+def _pr_body(ch, by: str, evidence: dict, head: str) -> str:
+    cid, rnd = ch["id"], ch["round"]
+    val, rev, sec, chk = (latest(cid, k, rnd) for k in ("validation", "review", "security", "checks"))
+    verdicts = {v.get("id"): v.get("verdict", "unverifiable") for v in (val or {}).get("requirements", []) if isinstance(v, dict)}
+    rows = (val or {}).get("matrix") or [{"id": r["id"]} for r in ch["cis"]["requirements"]]
+    lines = [f"Change `{cid}`: {_md(ch['title'], 120)}", "", f"- CIS sha256: `{ch['cis_hash']}`", f"- Branch head: `{head}`",
+             f"- {by}", f"- Rounds: {rnd + 1}", ""]
+    if evidence.get("overridden"):
+        lines += ["### Overridden at escalation", "The human accepted the branch with these still open:"]
+        lines += [f"- {_md(x)}" for x in evidence["overridden"][:20]] + [""]
+    lines.append("### Requirements")
+    lines += [f"- {_md(r['id'], 40)}: {verdicts.get(r['id'], 'not validated')}; code: {_md(', '.join(r.get('code', [])) or '-')}; "
+              f"tests: {_md(', '.join(r.get('tests', [])) or '-')}" for r in rows]
+    lines += ["", "### Checks and reviews (last round)"]
+    lines += ([f"- Check {_md(c['name'], 80)}: {'pass' if c['ok'] else 'FAIL'}" for c in chk["results"]] if chk else
+              ["- The checks did not run in this round"])
+    n = lambda rep, sev: sum(1 for f in (rep or {}).get("findings", []) if f.get("severity") in sev)  # noqa: E731
+    lines += [f"- Code Review: {_md((rev or {}).get('verdict', 'no report'), 40)}, {n(rev, ('blocker', 'major'))} blocking finding(s)",
+              "- Requirements Validator: " + (f"{len(val.get('blocking', []))} blocking item(s)" if val else "no report"),
+              f"- Security Audit: {_md((sec or {}).get('verdict', 'no report'), 40)}, {n(sec, ('critical', 'high'))} critical or high finding(s)",
+              "", "Opened by WEAVE, the governed AI orchestrator. Review it and merge it here on GitHub."]
+    return "\n".join(lines)[:12000]
+
+
+def _open_pr(ch, cell: dict, by: str, evidence: dict, head: str, actor: str):
+    """Push the change's branch to the cell's GitHub repo and open (or reuse) its pull request: the first time it opens
+    the PR, after a round that answers a review it pushes the new commits (a plain fast-forward) and the same PR updates
+    in place. Nothing is merged here: the change is pr_open until watch_prs sees the PR merged or closed. GitHub
+    errors are audited and raised."""
+    cid, base = ch["id"], cell.get("base_branch", "main")
+    try:
+        slug = github.repo_slug(cell["url"])
+        github.push_branch(cell["repo"], cell["url"], ch["branch"])
+        pr = github.find_or_create_pr(slug, base, ch["branch"], f"{ch['title'][:100]} (WEAVE {cid})",
+                                      _pr_body(ch, by, evidence, head))
+    except github.GitHubError as e:
+        audit.record(actor, "change.pr_failed", cid, error=str(e)[:500])
+        raise
+    now = time.time()
+    update(cid, pr_url=pr["url"], pr_number=pr["number"], pr_opened_at=ch["pr_opened_at"] or now, pr_activity_at=now,
+           pr_checked_at=now, pr_flags="")
+    audit.record(actor, "change.pr_updated" if ch["pr_number"] else "change.pr_opened", cid, repo=slug, base=base,
+                 branch=ch["branch"], head=head, url=pr["url"], number=pr["number"], reused=pr["reused"])
+    set_status(cid, "pr_open", f"PR #{pr['number']} is open on GitHub; approval and merge happen there", actor)
+
+
+def open_pr_after_review(ch) -> bool:
+    """The judge calls this when a round is clean on a cell with a url: no human gate, the PR is the review. The
+    deterministic secret scan has already passed in this round. If GitHub fails the change escalates, and approving
+    the escalation tries again. Returns whether the PR is open."""
+    by = "Opened by WEAVE after automated checks and reviews; approval happens in this PR review"
+    try:
+        _open_pr(ch, cells.get(ch["cell"]), by, {}, workspace.head_sha(Path(ch["worktree"])), "orchestrator")
+    except github.GitHubError as e:
+        set_status(ch["id"], "escalated", f"Needs a human: could not open the GitHub pull request. {e}")
+        return False
+    return True
+
+
 @_serial
 def request_changes_g3(cid: str, comment: str):
     ch = get(cid)
@@ -414,6 +498,8 @@ def reject(cid: str, comment: str = ""):
     ch = get(cid)
     if not ch or ch["status"] in ("merged", "rejected"):
         raise GateError("Nothing to reject")
+    if ch["status"] == "pr_open":
+        raise GateError("The pull request is open on GitHub. Close it there and WEAVE marks the change rejected")
     _gate(cid, ch["status"], "rejected", comment, {})
     set_status(cid, "rejected", comment or "Rejected by a human", human())
     start(cid)  # closes a thread paused at a gate; a running one stops at its next node
@@ -432,7 +518,7 @@ def kill(cid: str):
     if t and t.is_alive():
         t.join(timeout=3)  # a thread between steps notices the flag at once; one mid-call marks itself killed later
     ch = get(cid)
-    if not is_active(cid) and ch["status"] not in ("merged", "rejected"):
+    if not is_active(cid) and ch["status"] not in ("merged", "rejected", "pr_open"):
         set_status(cid, "killed", "Killed by an admin", human())
 
 
@@ -480,6 +566,145 @@ def watch_knowledge(interval: float = 15.0):
                         audit.record("knowledge_ingestor", "kg.build_failed", "", cell=cell["id"], error=str(e)[:300])
             time.sleep(interval)
     threading.Thread(target=loop, name="weave-kg-watch", daemon=True).start()
+
+
+# How often an open PR is asked about: every minute for a day after it opened or last saw activity, every 10 minutes
+# up to a week, then hourly. A PR can stay open for weeks, and a backlog of old ones must stay far under GitHub's rate limit.
+DAY = 86400
+POLL_STEPS = ((DAY, 60), (7 * DAY, 600))
+POLL_SLOW = 3600
+
+
+def _ts(iso: str) -> float:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() if iso else 0.0
+
+
+def pr_due(ch, now: float) -> bool:
+    age = now - ch["pr_activity_at"]
+    every = next((s for limit, s in POLL_STEPS if age < limit), POLL_SLOW)
+    return now - ch["pr_checked_at"] >= every
+
+
+def _login(r: dict) -> str:
+    return (r.get("author") or {}).get("login", "")
+
+
+@_serial
+def poll_pr(cid: str):
+    """Ask GitHub about one open PR. Everything the watcher knows lives in the changes row (pr_* columns).
+    Merged: the clone's base branch, code graph and vector index follow, the G3 gate is recorded with the GitHub
+    reviewers as approvers, and the change is `merged`. Closed without a merge: `rejected`. A review that requests
+    changes starts a new round. Open: conflict and stale flags are noted once."""
+    ch = get(cid)
+    if not ch or ch["status"] != "pr_open":
+        return
+    cell = cells.get(ch["cell"])
+    db.run("UPDATE changes SET pr_checked_at=? WHERE id=?", (time.time(), cid))  # a failing call backs off too
+    slug, n = github.repo_slug(cell["url"]), ch["pr_number"]
+    pr = github.pr_state(slug, n)
+    state = pr.get("state")
+    evidence = {"pr": ch["pr_url"], "merge_sha": (pr.get("mergeCommit") or {}).get("oid", ""),
+                "head": pr.get("headRefOid", ""), "review_decision": pr.get("reviewDecision", "")}
+    if state == "MERGED":
+        by = (pr.get("mergedBy") or {}).get("login") or "someone on GitHub"
+        approvers = [_login(r) for r in pr.get("latestReviews") or [] if r.get("state") == "APPROVED" and _login(r)]
+        base = cell.get("base_branch", "main")
+        moved = github.fast_forward_base(cell["repo"], cell["url"], base)
+        codegraph.build(cell)
+        _rag().sync_cell_async(cell)
+        audit.record(by, "change.merged", cid, into=base, sha=evidence["merge_sha"], via="github", pr=n, url=ch["pr_url"],
+                     local_branch_updated=moved)
+        _gate(cid, "G3", "approved", f"Approved in the GitHub review of PR #{n}", evidence, who=", ".join(approvers) or by)
+        set_status(cid, "merged", f"PR #{n} merged on GitHub by {by}"
+                   + ("" if moved else f". The local {base} branch was not moved: it has local commits or uncommitted changes"), by)
+    elif state == "CLOSED":
+        audit.record("github", "change.pr_closed", cid, pr=n, url=ch["pr_url"])
+        _gate(cid, "G3", "rejected", f"PR #{n} was closed on GitHub without merging", evidence, who="github")
+        set_status(cid, "rejected", f"PR #{n} was closed on GitHub without merging", "github")
+    elif state == "OPEN":
+        _poll_open(ch, cell, slug, pr)
+
+
+def _poll_open(ch, cell: dict, slug: str, pr: dict):
+    cid, n, last = ch["id"], ch["pr_number"], ch["pr_last_review_at"]
+    reviews = sorted((r for r in pr.get("reviews") or [] if r.get("submittedAt")), key=lambda r: r["submittedAt"])
+    activity = max(ch["pr_activity_at"], _ts(pr.get("updatedAt", "")))
+    seen = {"pr_decision": pr.get("reviewDecision") or "", "pr_activity_at": activity,
+            "pr_reviewer": _login(reviews[-1]) if reviews else ch["pr_reviewer"]}
+    requested = [r for r in reviews if r.get("state") == "CHANGES_REQUESTED" and r["submittedAt"] > last]
+    if requested:
+        update(cid, **seen)
+        return _pr_changes_requested(ch, slug, requested)
+    flags, base, notes = set(filter(None, ch["pr_flags"].split(","))), cell.get("base_branch", "main"), []
+    days = int((time.time() - activity) // DAY)
+    for flag, on, note in (("conflict", pr.get("mergeable") == "CONFLICTING",
+                            f"PR conflicts with {base}; resolve on GitHub or request changes"),
+                           ("stale", time.time() - activity > config.PR_STALE_DAYS * DAY,
+                            f"No activity on PR #{n} for {days} days")):
+        if on:
+            notes.append(note)
+            if flag not in flags:
+                audit.record("github", f"change.pr_{flag}", cid, pr=n, url=ch["pr_url"], base=base, days=days)
+        (flags.add if on else flags.discard)(flag)
+    changes = {k: v for k, v in seen.items() if ch[k] != v}
+    if ",".join(sorted(flags)) != ch["pr_flags"]:
+        changes.update(pr_flags=",".join(sorted(flags)), note=" ".join(notes) or f"PR #{n} is open on GitHub; approval and merge happen there")
+    if changes:
+        update(cid, **changes)
+
+
+def _pr_changes_requested(ch, slug: str, requested: list[dict]):
+    """A reviewer asked for changes on GitHub: their text (the review bodies and the inline comments written since
+    the last handled review) becomes the human feedback of the next round. It is text from GitHub, so it is neutralized
+    here and wrapped as untrusted data when the builders read it. Escalates when the round limit is reached."""
+    cid, n, last = ch["id"], ch["pr_number"], ch["pr_last_review_at"]
+    newest, reviewer = requested[-1]["submittedAt"], _login(requested[-1])
+    comments = [c for c in github.pr_comments(slug, n) if c.get("created_at", "") > last]
+    lines = [r["body"].strip() for r in requested if (r.get("body") or "").strip()]
+    lines += [f"- {c.get('path')}:{c.get('line') or c.get('original_line')} {c.get('body', '').strip()}" for c in comments]
+    text = agents.neutralize("\n\n".join(lines) or "Changes requested, no comment text.")[:6000]
+    update(cid, pr_last_review_at=max([newest, *(c.get("created_at", "") for c in comments)]))
+    log(cid, reviewer, "human_feedback", {"round": ch["round"], "comment": text, "source": "github"})
+    _gate(cid, "G3", "changes_requested", text, {"pr": ch["pr_url"]}, who=reviewer)
+    seen = {"pr": n, "url": ch["pr_url"], "reviewer": reviewer, "comments": len(comments), "budget_before": ch["budget"]}
+    if ch["round"] + 1 >= _round_limit(ch):
+        audit.record(reviewer, "change.pr_changes_requested", cid, **seen, budget_after=ch["budget"], escalated=True)
+        set_status(cid, "escalated", f"PR #{n}: {reviewer} requested changes but the limit of {_round_limit(ch)} rounds is "
+                                     "reached. A human has to decide: request changes, retry, or close the PR on GitHub.", "github")
+        return
+    # a review can arrive days later: it gets a fresh budget, as a human retry does. The round limit still bounds the cost
+    budget = max(ch["budget"], ch["spent"] + policy.risk_profile(ch["risk"] or "low")["budget_usd"])
+    audit.record(reviewer, "change.pr_changes_requested", cid, **seen, budget_after=budget, escalated=False)
+    update(cid, round=ch["round"] + 1, budget=budget)
+    set_status(cid, "building", f"{reviewer} requested changes on PR #{n}: back to Development (round {ch['round'] + 2})", "github")
+    start(cid)
+
+
+_pr_errors: dict[str, str] = {}
+
+
+def poll_due():
+    """One pass of the PR watcher: ask about the open PRs whose turn has come (pr_due)."""
+    now = time.time()
+    for ch in db.rows("SELECT * FROM changes WHERE status='pr_open'"):
+        if not pr_due(ch, now):
+            continue
+        try:
+            poll_pr(ch["id"])
+            _pr_errors.pop(ch["id"], None)
+        except Exception as e:  # gh missing, offline or rate limited: report once per distinct error, keep polling
+            if _pr_errors.get(ch["id"]) != str(e):
+                _pr_errors[ch["id"]] = str(e)
+                audit.record("github", "change.pr_poll_failed", ch["id"], error=str(e)[:300])
+
+
+def watch_prs(interval: float = 30.0):
+    """Run poll_due every `interval` seconds in a thread of its own."""
+    def loop():
+        while True:
+            poll_due()
+            time.sleep(interval)
+    threading.Thread(target=loop, name="weave-pr-watch", daemon=True).start()
 
 
 @_serial
