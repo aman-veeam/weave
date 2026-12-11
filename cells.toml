@@ -22,6 +22,45 @@ sandbox_image = "weave-sandbox:py312"
 development = ["src/**"]
 test = ["tests/**"]
 
+# RW-AMER-PROD-TEST test repos. `url` cells are cloned by `python -m weave cells-clone` (push disabled).
+[cells.auth-service]
+workload = "Authentication"
+platform = "Python service"
+url = "https://github.com/RW-AMER-PROD-TEST/auth-service.git"
+repo = "@data/repos/auth-service"
+base_branch = "main"
+max_level = 3
+public_api = ["app/main.py"]                     # HTTP routes: a change here raises the risk class
+security_sensitive = ["**/auth/**", "**/crypto/**"]
+checks = [["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]]
+test_command = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+# Where agent-written code runs. "docker": throwaway container, no network, only the worktree mounted read-only
+# (build once: docker build -t weave-sandbox:py312 sandbox/). "local": a subprocess as you, NOT isolated.
+sandbox = "docker"
+sandbox_image = "weave-sandbox:py312"
+
+[cells.auth-service.scope]   # where each agent may write, inside this cell's repo
+development = ["app/**"]
+test = ["tests/**"]
+
+[cells.data-pipeline]
+workload = "Data pipeline"
+platform = "Python batch jobs"
+url = "https://github.com/RW-AMER-PROD-TEST/data-pipeline.git"
+repo = "@data/repos/data-pipeline"
+base_branch = "main"
+max_level = 3
+public_api = ["dags/warehouse_dag.py"]           # schedule and task list the warehouse scheduler reads
+security_sensitive = ["**/crypto/**"]
+checks = [["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]]
+test_command = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+sandbox = "docker"
+sandbox_image = "weave-sandbox:py312"
+
+[cells.data-pipeline.scope]
+development = ["dags/**", "jobs/**"]
+test = ["tests/**"]
+
 # Add more cells the same way, e.g.:
 # [cells.vmware-windows]
 # workload = "VMware"
