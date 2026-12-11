@@ -59,6 +59,7 @@ MIGRATIONS = ["ALTER TABLE traces ADD COLUMN run_id TEXT NOT NULL DEFAULT ''",
               "ALTER TABLE audit ADD COLUMN mac TEXT NOT NULL DEFAULT ''",
               "ALTER TABLE changes ADD COLUMN pr_url TEXT NOT NULL DEFAULT ''",
               "ALTER TABLE changes ADD COLUMN pr_number INTEGER NOT NULL DEFAULT 0",
+              "ALTER TABLE traces ADD COLUMN replay_of TEXT NOT NULL DEFAULT ''",
               # the PR watcher's state: everything it needs to survive a restart (see orchestrator.poll_pr)
               "ALTER TABLE changes ADD COLUMN pr_opened_at REAL NOT NULL DEFAULT 0",
               "ALTER TABLE changes ADD COLUMN pr_checked_at REAL NOT NULL DEFAULT 0",

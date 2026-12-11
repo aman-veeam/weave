@@ -18,7 +18,8 @@ RULES = {"autonomy.ceiling": "its autonomy level is too low for this", "tool.all
          "scope.write": "the file is outside its write scope", "scope.deny": "the file is on the deny list",
          "scope.escape": "the path would leave the repository", "data.restricted": "the file is security-restricted",
          "supply_chain.dependency": "dependency changes need a security review", "kill.switch": "the kill switch is on",
-         "lease.conflict": "another agent is editing that file", "tool.unknown": "the tool is unknown"}
+         "lease.conflict": "another agent is editing that file", "tool.unknown": "the tool is unknown",
+         "opa.unavailable": "the policy engine (OPA) did not answer, so everything is denied"}
 STATUS = {"intake": "the Spec Analyst is reading the spec", "await_g1": "waiting for a human to sign the spec (G1)",
           "planning": "the Planner is drafting the plan", "await_g2": "waiting for a human to approve the plan (G2)",
           "building": "Development and Test are working", "checking": "deterministic checks are running",
@@ -150,10 +151,15 @@ def describe(kind: str, actor: str, d: dict) -> dict:
     if kind.startswith("admin."):
         what = {"admin.pause": "paused the change", "admin.resume": "resumed the change", "admin.kill": "killed the change",
                 "admin.retry": f"retried the change ({d.get('from_status')} → {d.get('to')})",
-                "admin.kill_all": "turned the GLOBAL kill switch " + ("ON" if d.get("on") else "off")}.get(kind, kind)
+                "admin.kill_all": "turned the GLOBAL kill switch " + ("ON" if d.get("on") else "off"),
+                "admin.replay": f"replayed model call {d.get('trace')} of the {who(d.get('agent', ''))} on the {d.get('tier')} tier"}.get(kind, kind)
         return out("human", f"{a} {what}", "bad" if "kill" in kind else "warn")
     if kind.startswith("kb."):
         return out("human", f"{a} {kind[3:]} design doc {d.get('doc') or d.get('title', '')}")
+    if kind == "registry.changed":
+        return out("system", "Agent registry changed: " + (", ".join(
+            [f"{n} updated" for n in d.get("changed", {})] + [f"{n} added" for n in d.get("added", [])] +
+            [f"{n} removed" for n in d.get("removed", [])]) or "no cards"), "warn")
     if kind == "maintenance.prune":
         return out("system", f"Retention cleanup removed {d.get('events', 0)} events and {d.get('traces', 0)} traces")
     if kind == "error":

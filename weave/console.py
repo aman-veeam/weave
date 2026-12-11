@@ -13,7 +13,7 @@ from .cell import cells, decisions, orchestrator, workspace
 from .control import audit, policy
 from .knowledge import codegraph, parse
 from .web import _badge, _csrf, _error, _mac, _page, _post, _when, app, e
-from . import flow_pages, live_pages, rag_pages  # noqa: E402
+from . import flow_pages, live_pages, rag_pages, replay  # noqa: E402
 
 CID = re.compile(r"^\d{6}-[0-9a-f]{6}$")
 TID = re.compile(r"^[0-9a-f]{16}$")
@@ -596,7 +596,7 @@ def trace_page(tid: str):
     return _page("Trace", f'<h2>Model call {tid}</h2><p class="muted">{e(t["agent"])} · {e(t["model"])} · '
                  f'{t["tokens_in"]} in / {t["tokens_out"]} out · {_money(t["cost"])} · guardrails {e(t["guardrails"])} · '
                  f'<a href="/change/{t["change_id"]}">change</a></p><div class="card"><h4>system</h4><pre class="code">{e(t["system"])}</pre>'
-                 f'{msgs}<h4>completion</h4><pre class="code">{e(t["completion"])}</pre></div>')
+                 f'{msgs}<h4>completion</h4><pre class="code">{e(t["completion"])}</pre></div>' + replay.panel(t))
 
 
 @app.get("/policy", response_class=HTMLResponse)

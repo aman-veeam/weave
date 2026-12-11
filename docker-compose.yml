@@ -3,6 +3,8 @@
 #   2. docker compose up -d            starts Postgres
 #   3. python -m weave rag-migrate     creates extensions and tables
 # The port is bound to 127.0.0.1 only: no other machine can reach the database (RAG-PLAN.md section 4.6).
+# The opa service is the production policy engine (WEAVE_POLICY_ENGINE=opa, PLAN.md 7.2): `docker compose up -d opa`,
+# then `python -m weave opa-sync`. Same rule: bound to 127.0.0.1 only. It reads policy/ read-only.
 name: weave-knowledge
 
 services:
@@ -22,6 +24,15 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    restart: unless-stopped
+
+  opa:
+    image: openpolicyagent/opa:1.22.4
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--disable-telemetry", "/policy"]
+    ports:
+      - "127.0.0.1:${WEAVE_OPA_PORT:-8181}:8181"
+    volumes:
+      - ./policy:/policy:ro
     restart: unless-stopped
 
 secrets:

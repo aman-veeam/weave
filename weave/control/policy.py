@@ -1,6 +1,9 @@
 """Policy engine. Decides allow/deny for every tool call; the agent never sees or edits the rules.
 
 Every decision names the rule that made it, so the audit log can answer "why was this blocked?".
+
+Two engines decide the same way (WEAVE_POLICY_ENGINE): the Python rules below, and OPA running policy/weave.rego
+(control/opa.py). Python always does what needs the database or the OS; tests/test_opa_parity.py keeps them identical.
 """
 import os
 import re
@@ -16,6 +19,7 @@ class Decision:
     allowed: bool
     rule: str
     reason: str = ""
+    engine: str = "python"
 
 
 @lru_cache(maxsize=1)
@@ -109,6 +113,13 @@ def killed(change_id: str) -> str:
 
 
 def check(agent: str, tool: str, args: dict, change: dict, cell: dict) -> Decision:
+    if config.POLICY_ENGINE == "opa":
+        from . import opa  # opa.py builds on this module
+        return opa.check(agent, tool, args, change, cell)
+    return _check_python(agent, tool, args, change, cell)
+
+
+def _check_python(agent: str, tool: str, args: dict, change: dict, cell: dict) -> Decision:
     pol = rules()
     why = killed(change["id"])
     if why:
