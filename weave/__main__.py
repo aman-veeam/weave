@@ -24,6 +24,7 @@ def main():
     pr = sub.add_parser("prune", help="delete old events, traces and overlay graphs of finished changes (never audit)")
     pr.add_argument("--days", type=int, default=30)
     sub.add_parser("fetch-models", help="download the local embedding/rerank models once")
+    sub.add_parser("cache-clear", help="delete every entry of the gateway's semantic cache (needs Postgres)")
     sub.add_parser("reindex", help="rebuild the design-doc search index")
     s = sub.add_parser("search", help="search the design docs from the terminal")
     s.add_argument("query")
@@ -127,6 +128,9 @@ def main():
     elif a.cmd == "prune":
         from .maintenance import prune
         print(prune(max(1, a.days)))
+    elif a.cmd == "cache-clear":
+        from .control import semantic_cache
+        print(f"Cleared {semantic_cache.clear()} semantic-cache entries.")
     elif a.cmd == "fetch-models":
         from .knowledge import index
         index.fetch_models()

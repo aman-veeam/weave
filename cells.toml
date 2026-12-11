@@ -1,10 +1,12 @@
 # One cell per workload x platform. Each cell owns its repo, write scopes, checks and autonomy limit.
+# description: one sentence on what the cell owns; the intent qualifier matches specs against it (optional).
 # repo: absolute path, path relative to this file, or "@data/..." for a path inside WEAVE_HOME.
 # checks: deterministic, run before any LLM review. "{python}" is the Python running WEAVE.
 
 [cells.k8s-linux]
 workload = "Kubernetes"
 platform = "Linux agent"
+description = "Restores Kubernetes persistent volume claims and namespaces from backups on Linux nodes"
 repo = "@data/repos/k8s-restore"
 base_branch = "main"
 max_level = 3
@@ -26,6 +28,7 @@ test = ["tests/**"]
 [cells.auth-service]
 workload = "Authentication"
 platform = "Python service"
+description = "HTTP service that signs users in, issues and validates tokens and publishes OIDC discovery and signing keys"
 url = "https://github.com/RW-AMER-PROD-TEST/auth-service.git"
 repo = "@data/repos/auth-service"
 base_branch = "main"
@@ -46,6 +49,7 @@ test = ["tests/**"]
 [cells.data-pipeline]
 workload = "Data pipeline"
 platform = "Python batch jobs"
+description = "Scheduled batch jobs that extract, transform and load data into the warehouse, orchestrated by DAGs"
 url = "https://github.com/RW-AMER-PROD-TEST/data-pipeline.git"
 repo = "@data/repos/data-pipeline"
 base_branch = "main"

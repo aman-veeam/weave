@@ -52,6 +52,24 @@ tools = ["list_files", "read_file", "search_code", "find_symbol", "callers_of", 
 max_level = 1
 tools = []
 
+# Semantic cache of the gateway (weave/control/semantic_cache.py). Single-shot agents only: an agent that holds tools
+# runs a tool loop and may not be listed (the cache refuses to start if one is). A stored reply answers a call only
+# for the same agent, model and system prompt, and a similar prompt must also carry the same numbers and identifiers.
+[gateway.cache]
+agents = ["spec_analyst", "broadcast"]
+threshold = 0.95      # cosine similarity of the redacted user message for a near hit
+ttl_days = 14         # entries older than this are never served and are pruned
+max_entries = 5000    # least recently used go first
+
+# Intent qualifier (weave/cell/intent.py): picks the cell for a spec when the author did not. The weights add up to 1.
+[intent]
+profile_weight = 0.4  # similarity of the spec to each cell's profile (cells.toml and its repo)
+history_weight = 0.4  # similarity-weighted vote of the nearest signed past changes
+analyst_weight = 0.2  # the Spec Analyst's own workload/platform guess (the name match)
+top_k = 5
+min_history = 3       # fewer signed past changes than this and the history vote is left out
+min_margin = 0.05     # best minus second-best score below this: no pick, the author chooses the cell
+
 # Blast radius sets the ceiling, budget and planning model. The author can lower these at G1, never raise them.
 [risk.low]
 ceiling = 3
