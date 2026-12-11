@@ -33,6 +33,7 @@ def main():
     sub.add_parser("rag-secret", help="create the knowledge-database password file (never overwrites)")
     sub.add_parser("rag-migrate", help="apply pending knowledge-database migrations")
     sub.add_parser("rag-status", help="show knowledge-database health, migrations and indexed repos")
+    sub.add_parser("rag-backfill-identifiers", help="add split-identifier keywords to chunks indexed before migration 003")
     sub.add_parser("rag-fetch-models", help="download the pinned embedding and re-ranking models once")
     ri = sub.add_parser("rag-ingest", help="index every wanted branch of the repos in rag_sources.toml")
     ri.add_argument("--repo", action="append", help="only this repo (repeatable)")
@@ -72,6 +73,8 @@ def main():
         pg = PostgresSettings.from_env()
         if a.cmd == "rag-fetch-models":
             print(cli.fetch_models())
+        elif a.cmd == "rag-backfill-identifiers":
+            print(cli.backfill_identifiers(pg))
         elif a.cmd == "rag-ingest":
             print(cli.ingest(pg, a.repo, fetch=not a.no_fetch))
         elif a.cmd == "rag-designs-sync":

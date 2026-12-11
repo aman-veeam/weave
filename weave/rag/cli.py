@@ -1,4 +1,4 @@
-"""Command-line actions for the knowledge database: rag-secret, rag-migrate, rag-status."""
+"""Command-line actions for the knowledge database: rag-secret, rag-migrate, rag-status, rag-backfill-identifiers."""
 from pathlib import Path
 
 from .database import Database, new_password
@@ -33,6 +33,17 @@ def migrate(settings: PostgresSettings) -> str:
         return f"Applied migrations: {applied}" if applied else "Database is up to date."
     finally:
         db.dispose()
+
+
+def backfill_identifiers(settings: PostgresSettings) -> str:
+    """Split-identifier keywords for chunks indexed before migration 003. Needs no models; safe to run again."""
+    from .service import KnowledgeService
+    svc = KnowledgeService(settings, use_reranker=False)
+    try:
+        filled = svc.table.backfill_identifiers()
+        return f"Filled identifier keywords for {filled} chunks."
+    finally:
+        svc.close()
 
 
 def fetch_models() -> str:
@@ -119,6 +130,8 @@ def evaluate_index(settings: PostgresSettings, golden: Path, rerank: bool = True
 
 
 def status(settings: PostgresSettings) -> str:
+    from .settings import VectorTableSettings
+    from .vector_table import VectorTable
     db = Database(settings)
     try:
         if not db.ping():
@@ -131,6 +144,10 @@ def status(settings: PostgresSettings) -> str:
         if db.extension_version("vector"):
             states = IndexStateRepository(db).all()
             lines.append(f"Indexed repos: {len(states)}")
+            table = VectorTable(db, VectorTableSettings())
+            if 3 in m.applied() and table.exists() and (missing := table.missing_identifiers()):
+                lines.append(f"Chunks without identifier keywords: {missing} "
+                             "(run `python -m weave rag-backfill-identifiers`)")
             lines += [f"  {s.repo}@{s.branch}: {s.indexed_sha[:12]} ({s.model_id})" for s in states]
         return "\n".join(lines)
     finally:

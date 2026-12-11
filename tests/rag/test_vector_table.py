@@ -73,7 +73,7 @@ def test_setup_creates_the_table(table):
 def test_column_types(table, migrated_db):
     assert column_types(migrated_db, table.settings) == {
         "id": "bigint", "text": "character varying", "metadata_": "jsonb", "node_id": "character varying",
-        "embedding": "halfvec(3)", "text_search_tsv": "tsvector"}
+        "embedding": "halfvec(3)", "text_search_tsv": "tsvector", "identifier_tsv": "tsvector"}
 
 
 def test_real_dimension_table_uses_halfvec_1024(migrated_db):
@@ -96,6 +96,7 @@ def test_indexes(table):
     assert "USING hnsw (embedding halfvec_cosine_ops)" in hnsw and "m='16'" in hnsw and "ef_construction='64'" in hnsw
     assert "USING gin (text_search_tsv)" in defs["test_chunks_idx"]
     assert "gin_trgm_ops" in defs["data_test_chunks_symbol_trgm"]
+    assert "USING gin (identifier_tsv)" in defs["data_test_chunks_identifier_tsv_idx"]
     for key in FILTER_KEYS:
         assert f"((metadata_ ->> '{key}'::text))" in defs[f"test_chunks_idx_{key}_text"]
 

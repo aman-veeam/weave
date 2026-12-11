@@ -56,6 +56,21 @@ def test_status_lists_indexed_repos(migrated_db):
     assert "  k8s-restore@main: abababababab (qwen3-emb-0.6b@1024)" in cli.status(migrated_db.settings)
 
 
+def test_backfill_identifiers_fills_old_rows_and_status_reports_them(migrated_db):
+    from llama_index.core.schema import TextNode
+
+    from weave.rag.settings import VectorTableSettings
+    from weave.rag.vector_table import VectorTable
+    table = VectorTable(migrated_db, VectorTableSettings())
+    table.setup()
+    table.store.add([TextNode(id_="00000000-0000-0000-0000-000000000001", text="def restorePvc(): pass",
+                              embedding=[0.1] * 1024, metadata={"repo": "r", "branch": "main", "path": "a.py"})])
+    assert "Chunks without identifier keywords: 1 (run `python -m weave rag-backfill-identifiers`)" in cli.status(migrated_db.settings)
+    assert cli.backfill_identifiers(migrated_db.settings) == "Filled identifier keywords for 1 chunks."
+    assert "without identifier" not in cli.status(migrated_db.settings)
+    assert cli.backfill_identifiers(migrated_db.settings) == "Filled identifier keywords for 0 chunks."
+
+
 def test_command_line_entry_point(fresh_db):
     env = {**os.environ, "WEAVE_PG_DATABASE": fresh_db.settings.database,
            "WEAVE_PG_PASSWORD_FILE": str(fresh_db.settings.password_file),
@@ -69,6 +84,7 @@ def test_command_line_entry_point(fresh_db):
 
     assert f"Applied migrations: {VERSIONS}" in run("rag-migrate")
     assert f"Migrations applied: {VERSIONS} of {VERSIONS}" in run("rag-status")
+    assert "Filled identifier keywords for 0 chunks." in run("rag-backfill-identifiers")
 
 
 # ---- docker-compose.yml ----------------------------------------------------------------------------------------

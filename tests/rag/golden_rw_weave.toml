@@ -1,0 +1,182 @@
+# Golden questions for the RW-WEAVE-PROD-TEST repos (answer key checked against origin/main on 2026-12-11).
+# kind: nl = plain English, split = identifier words with spaces, exact = the identifier itself.
+
+[[questions]]
+# kind: nl
+question = "How are passwords hashed before they are stored?"
+repo = "weave-auth-service"
+path = "app/users.py"
+
+[[questions]]
+# kind: nl
+question = "After how many failed logins is an account locked?"
+repo = "weave-auth-service"
+path = ["app/users.py", "app/config.py"]
+
+[[questions]]
+# kind: nl
+question = "What happens when a refresh token is used twice?"
+repo = "weave-auth-service"
+path = "app/sessions.py"
+
+[[questions]]
+# kind: nl
+question = "How long is an access token valid by default?"
+repo = "weave-auth-service"
+path = "app/config.py"
+
+[[questions]]
+# kind: nl
+question = "Which endpoint returns the signed-in user's profile claims?"
+repo = "weave-auth-service"
+path = "app/main.py"
+
+[[questions]]
+# kind: nl
+question = "How are old signing keys kept so earlier tokens still verify?"
+repo = "weave-auth-service"
+path = "app/keys.py"
+
+[[questions]]
+# kind: split
+question = "issue access token"
+repo = "weave-auth-service"
+path = "app/tokens.py"
+
+[[questions]]
+# kind: split
+question = "refresh token reused"
+repo = "weave-auth-service"
+path = "app/sessions.py"
+
+[[questions]]
+# kind: split
+question = "key ring rotate"
+repo = "weave-auth-service"
+path = "app/keys.py"
+
+[[questions]]
+# kind: split
+question = "load or generate signing key"
+repo = "weave-auth-service"
+path = "app/keys.py"
+
+[[questions]]
+# kind: split
+question = "current claims from the bearer header"
+repo = "weave-auth-service"
+path = "app/main.py"
+
+[[questions]]
+# kind: exact
+question = "Where is TokenIssuer defined?"
+repo = "weave-auth-service"
+path = "app/tokens.py"
+
+[[questions]]
+# kind: exact
+question = "What does SessionStore.rotate return?"
+repo = "weave-auth-service"
+path = "app/sessions.py"
+
+[[questions]]
+# kind: exact
+question = "AUTH_MAX_LOGIN_ATTEMPTS"
+repo = "weave-auth-service"
+path = "app/config.py"
+
+[[questions]]
+# kind: exact
+question = "discovery_document"
+repo = "weave-auth-service"
+path = "app/oidc.py"
+
+[[questions]]
+# kind: nl
+question = "When does the nightly warehouse job run?"
+repo = "weave-data-pipeline"
+path = "dags/warehouse_dag.py"
+
+[[questions]]
+# kind: nl
+question = "What happens to rows that fail validation?"
+repo = "weave-data-pipeline"
+path = ["jobs/nightly_load.py", "pipeline/transform.py"]
+
+[[questions]]
+# kind: nl
+question = "Which currencies does the pipeline accept?"
+repo = "weave-data-pipeline"
+path = "pipeline/config.py"
+
+[[questions]]
+# kind: nl
+question = "How does the pipeline keep only the latest version of an order?"
+repo = "weave-data-pipeline"
+path = "pipeline/transform.py"
+
+[[questions]]
+# kind: nl
+question = "Why can a load be re-run for the same day without duplicates?"
+repo = "weave-data-pipeline"
+path = "pipeline/load.py"
+
+[[questions]]
+# kind: nl
+question = "What checks run on the warehouse after loading?"
+repo = "weave-data-pipeline"
+path = "pipeline/verify.py"
+
+[[questions]]
+# kind: split
+question = "max reject ratio"
+repo = "weave-data-pipeline"
+path = ["pipeline/config.py", "jobs/nightly_load.py"]
+
+[[questions]]
+# kind: split
+question = "last loaded day"
+repo = "weave-data-pipeline"
+path = "pipeline/load.py"
+
+[[questions]]
+# kind: split
+question = "next window to load"
+repo = "weave-data-pipeline"
+path = "jobs/nightly_load.py"
+
+[[questions]]
+# kind: split
+question = "verification failed"
+repo = "weave-data-pipeline"
+path = "pipeline/verify.py"
+
+[[questions]]
+# kind: split
+question = "exit code when the source is missing"
+repo = "weave-data-pipeline"
+path = ["jobs/nightly_load.py", "pipeline/extract.py"]
+
+[[questions]]
+# kind: exact
+question = "EXIT_TOO_MANY_REJECTS"
+repo = "weave-data-pipeline"
+path = "jobs/nightly_load.py"
+
+[[questions]]
+# kind: exact
+question = "parse_row"
+repo = "weave-data-pipeline"
+path = "pipeline/transform.py"
+
+[[questions]]
+# kind: exact
+question = "execution_order"
+repo = "weave-data-pipeline"
+path = "dags/warehouse_dag.py"
+
+[[questions]]
+# kind: exact
+question = "PIPELINE_WAREHOUSE"
+repo = "weave-data-pipeline"
+path = "pipeline/config.py"

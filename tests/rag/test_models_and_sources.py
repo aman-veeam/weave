@@ -102,11 +102,14 @@ def test_sigmoid_matches_the_formula_and_never_overflows(x):
 
 # ---- sources -------------------------------------------------------------------------------------------------
 
-def test_real_sources_file_lists_the_seven_rw_repos():
+def test_real_sources_file_lists_the_rw_repos():
     s = load_sources(sources_file())
     assert [r.name for r in s.repos] == ["auth-service", "payments-api", "web-storefront", "data-pipeline",
-                                         "infra-terraform", "mobile-app", "pd-compare-lab"]
-    assert all(r.url.startswith("https://github.com/RW-AMER-PROD-TEST/") and r.branches == ("*",) for r in s.repos)
+                                         "infra-terraform", "mobile-app", "pd-compare-lab",
+                                         "weave-auth-service", "weave-data-pipeline"]
+    assert all(r.url.startswith("https://github.com/RW-AMER-PROD-TEST/") for r in s.repos[:7])
+    assert all(r.url.startswith("https://github.com/RW-WEAVE-PROD-TEST/") for r in s.repos[7:])
+    assert all(r.branches == ("*",) for r in s.repos)
     assert s.checkout_dir == config.DATA / "repos" / "rw"
 
 

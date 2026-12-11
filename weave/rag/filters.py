@@ -59,6 +59,16 @@ class FilterBuilder:
     def count(self) -> int:
         return len(self._filters)
 
+    def sql(self) -> tuple[str, dict]:
+        """The same conditions as a WHERE fragment with bound parameters, for the searches we run in SQL ourselves
+        (keywords, graph). One builder feeds every list, so no list can apply a different filter."""
+        clauses, params = [], {}
+        for i, f in enumerate(self._filters):
+            op = "= ANY" if f.operator == FilterOperator.IN else "<> ALL"  # NULL (key missing) matches neither
+            clauses.append(f"metadata_->>'{f.key}' {op}(CAST(:f{i} AS text[]))")
+            params[f"f{i}"] = list(f.value)
+        return (" AND ".join(clauses) or "TRUE"), params
+
     def build(self) -> MetadataFilters | None:
         """None when no condition was added (PGVectorStore then filters nothing)."""
         if not self._filters:

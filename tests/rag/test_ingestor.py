@@ -236,3 +236,10 @@ def test_skipped_branches_are_neither_indexed_nor_removed(env):
     assert [(r.branch, r.mode) for r in reports] == [("develop", "unchanged")]
     assert "app/x.py" not in env.paths("main") and env.paths("main")  # main untouched, not deleted
     assert env.states.get("auth-service", "main") is not None
+
+
+def test_ingest_writes_identifier_keywords_for_every_chunk(env):
+    env.sync()
+    assert env.table.missing_identifiers() == 0
+    found = env.table.search_keywords(["discovery", "document"], FilterBuilder(), 5)
+    assert [n.node.metadata["path"] for n in found] == ["app/oidc.py"]  # discovery_document, split
