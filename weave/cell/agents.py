@@ -205,8 +205,9 @@ def run_agent(run: Run, role_prompt: str, task: str, report_schema: str, require
     """Run one agent task to completion. Returns the finish report (the handoff record).
     context_query: what to retrieve from the knowledge service for this task (the Context step); "" = nothing.
 
-    WEAVE_AGENT_RUNTIME picks the loop: "classic" (default) is the JSON action loop in weave/graph/agent_graph.py;
-    "deep" is a Deep Agents loop with native tool calls (weave/graph/deep_agent.py, needs WEAVE_BACKEND=anthropic).
+    WEAVE_AGENT_RUNTIME picks the loop: "deep" (default) is a Deep Agents loop with tool calls
+    (weave/graph/deep_agent.py; native with the anthropic backend, JSON-carried with claude-cli); "classic" is the
+    JSON action loop in weave/graph/agent_graph.py.
     """
     task += _knowledge_context(run, context_query)  # before either runtime: same policy gate and audit
     if config.AGENT_RUNTIME == "deep":

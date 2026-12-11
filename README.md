@@ -39,12 +39,16 @@ Model backend (picked automatically, override with `WEAVE_BACKEND`):
 - `anthropic`: the Anthropic SDK (`ANTHROPIC_API_KEY` or an `ant auth login` profile), with refusal fallback.
 
 Agent loop (`WEAVE_AGENT_RUNTIME`):
-- `classic` (default): the JSON action loop in `weave/graph/agent_graph.py`. Works with either backend.
-- `deep`: a [Deep Agents](https://docs.langchain.com/oss/python/deepagents/overview) loop in
-  `weave/graph/deep_agent.py`, with native tool calls, context summarization, a read-only research sub-agent,
-  prompt caching, and Pydantic-validated reports (`weave/cell/reports.py`). Needs `WEAVE_BACKEND=anthropic`,
-  because the `claude-cli` backend runs with tools turned off. Governance is unchanged: every model call goes
-  through the gateway and every file tool through the policy engine.
+- `classic`: the JSON action loop in `weave/graph/agent_graph.py`. Works with either backend.
+- `deep` (default): a [Deep Agents](https://docs.langchain.com/oss/python/deepagents/overview) loop in
+  `weave/graph/deep_agent.py`, with context summarization, a read-only research sub-agent, and Pydantic-validated
+  reports (`weave/cell/reports.py`). Runs on either backend:
+  - `anthropic`: native tool calls and prompt caching. Needs an API key.
+  - `claude-cli`: no API key, uses your Claude Code login. `claude -p` runs with Claude Code's own tools turned
+    off, so the gateway describes WEAVE's tools in the prompt and the model replies with JSON tool calls, which are
+    checked and retried up to 3 times. Slower (one process per step) and without prompt caching.
+
+  Governance is unchanged: every model call goes through the gateway and every file tool through the policy engine.
 
 Tiers (from the design doc): small `claude-haiku-5-5`, default `claude-sonnet-5-5`, high `claude-opus-5-5`
 (planning for critical-risk changes).
