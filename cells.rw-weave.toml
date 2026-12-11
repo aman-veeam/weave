@@ -1,0 +1,43 @@
+# Live cells: the RW-WEAVE-PROD-TEST repos (real code, tests and docs/DESIGN.md). Use with WEAVE_CELLS=cells.rw-weave.toml
+# (scripts/run-weave.ps1 sets it). cells.toml stays the file the offline tests and the k8s demo use.
+# Cell ids match the repo names in rag_sources.toml, so the code graph, RAG grounding and re-indexing after a merge all
+# refer to the same index entries. G3 opens a pull request on GitHub for these cells (see README, "Where the human is").
+# repo: "@data/..." is a path inside WEAVE_HOME. checks: deterministic, run before any LLM review.
+
+[cells.weave-auth-service]
+workload = "Authentication"
+platform = "Python service"
+description = "OIDC token service: password sign-in, access and refresh tokens, session rotation, signing keys and JWKS"
+url = "https://github.com/RW-WEAVE-PROD-TEST/auth-service.git"
+repo = "@data/repos/weave-auth-service"
+base_branch = "main"
+max_level = 3
+public_api = ["app/main.py"]                     # HTTP routes: a change here raises the risk class
+security_sensitive = ["app/keys.py", "app/tokens.py", "**/crypto/**"]
+checks = [["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]]
+test_command = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+sandbox = "docker"
+sandbox_image = "weave-sandbox:weave-auth-service"  # python + the repo's requirements-dev.txt (scripts/run-weave.ps1 -Setup)
+
+[cells.weave-auth-service.scope]   # where each agent may write, inside this cell's repo
+development = ["app/**"]
+test = ["tests/**"]
+
+[cells.weave-data-pipeline]
+workload = "Data pipeline"
+platform = "Python batch jobs"
+description = "Nightly ETL of the orders export into a SQLite warehouse: extract, transform, load, verify, DAG schedule"
+url = "https://github.com/RW-WEAVE-PROD-TEST/data-pipeline.git"
+repo = "@data/repos/weave-data-pipeline"
+base_branch = "main"
+max_level = 3
+public_api = ["dags/warehouse_dag.py"]           # schedule and task list the warehouse scheduler reads
+security_sensitive = ["**/crypto/**"]
+checks = [["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]]
+test_command = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+sandbox = "docker"
+sandbox_image = "weave-sandbox:py312"            # standard library only; pytest is in the base image
+
+[cells.weave-data-pipeline.scope]
+development = ["dags/**", "jobs/**", "pipeline/**"]
+test = ["tests/**"]
