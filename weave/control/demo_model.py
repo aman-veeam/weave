@@ -111,6 +111,9 @@ def demo(model: str, system: str, messages: list[dict]) -> tuple[str, int, int, 
                     {"id": "F1", "severity": "major", "file": "src/restore/k8s/pvc.py", "line": 22,
                      "comment": "say it is incremental", "suggestion": "mention incremental"}]})), 900, 200, 0.0
         return _act("Looks good.", ("finish", {"verdict": "approve", "summary": "fine", "findings": []})), 900, 100, 0.0
+    if "Role: Security Audit agent" in system:
+        return _act("Checksum compare and a snapshot lookup: no injection, secrets or trust boundary.", ("finish", {
+            "verdict": "pass", "summary": "no security findings", "findings": []})), 900, 100, 0.0
     if "Role: Requirements Validator" in system:
         return _act("Both requirements have tests.", ("finish", {"summary": "all met", "requirements": [
             {"id": "R1", "verdict": "met", "evidence": ["tests/test_single_restore.py:4"]},

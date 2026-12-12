@@ -7,7 +7,7 @@ user: ""
 
 image:
   repository: weave
-  tag: dev            # dev-cli for model.backend = claude-cli
+  tag: dev            # one image for every backend (it includes Claude Code)
   pullPolicy: IfNotPresent
 
 # Scale the tenant to zero without touching its data (helm upgrade --set suspended=true).
@@ -15,7 +15,7 @@ suspended: false
 
 model:
   # demo: scripted, no credentials, zero cost. claude-cli: Claude Code with CLAUDE_CODE_OAUTH_TOKEN (personal dev use
-  # only, image tag dev-cli). anthropic: ANTHROPIC_API_KEY.
+  # only). anthropic: ANTHROPIC_API_KEY.
   backend: demo
   # Secret in this namespace holding ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN. Create it with kubectl, not with
   # Helm values: Helm keeps every value in its release history.

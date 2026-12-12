@@ -20,7 +20,7 @@ def init(force: bool = False, if_missing: bool = False):
             sys.exit(f"{dst} already exists. Use --force to recreate it (deletes it and its WEAVE worktrees).")
         for wt in config.WORKTREES.glob("*"):
             shutil.rmtree(wt, ignore_errors=True)
-        shutil.rmtree(dst)
+        shutil.rmtree(dst, onexc=_writable_and_retry)
     shutil.copytree(src, dst)
     workspace.git(dst, "init", "-q", "-b", "main")
     workspace.git(dst, "add", "-A")

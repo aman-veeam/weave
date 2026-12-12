@@ -2,12 +2,15 @@
 import pytest
 
 from test_e2e import SPEC, wait
-from weave import config, db
+from weave import config, db, demo
 from weave.cell import orchestrator
 from weave.control import audit, gateway
 
 
-def test_demo_backend_reaches_g3_through_review_loop(sandboxed, monkeypatch):
+def test_demo_backend_reaches_g3_through_review_loop(sandboxed, monkeypatch, capsys):
+    # The demo script edits the pristine demo repo; other tests merge their changes into the shared one.
+    demo.init(force=True)
+    capsys.readouterr()
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, gateway.BACKENDS["demo"])
     cid = orchestrator.submit("pvc-single-restore.md", SPEC)
     ch = wait(cid)
@@ -28,10 +31,27 @@ def test_demo_backend_reaches_g3_through_review_loop(sandboxed, monkeypatch):
     assert any(e["data"]["args"].get("path") == "tests/sneaky.py" for e in denied)
     assert ch["spent"] == 0  # the demo model is free
     assert {r["agent"] for r in db.rows("SELECT agent FROM runs WHERE change_id=?", (cid,))} == \
-        {"planner", "development", "test", "review", "validator"}
+        {"planner", "development", "test", "review", "security", "validator"}
     orchestrator.reject(cid, "demo test: leave the shared demo repo unmerged")
 
 
 def test_demo_backend_names_a_step_it_cannot_answer():
     with pytest.raises(gateway.GatewayError, match="no scripted answer"):
         gateway.BACKENDS["demo"]("m", "Role: Something new", [{"role": "user", "content": "x"}])
+
+
+def test_demo_backend_defaults_to_the_classic_runtime():
+    """Deep Agents needs tool calling, which the scripted demo model has not: a demo tenant must work as installed."""
+    import os
+    import subprocess
+    import sys
+    code = "from weave import config; print(config.AGENT_RUNTIME)"
+
+    def runtime(**env):
+        e = {k: v for k, v in os.environ.items() if k not in ("WEAVE_AGENT_RUNTIME", "WEAVE_BACKEND")}
+        return subprocess.run([sys.executable, "-c", code], env={**e, **env}, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    assert runtime(WEAVE_BACKEND="demo") == "classic"
+    assert runtime(WEAVE_BACKEND="claude-cli") == "deep"
+    assert runtime(WEAVE_BACKEND="demo", WEAVE_AGENT_RUNTIME="deep") == "deep"  # an explicit choice still wins

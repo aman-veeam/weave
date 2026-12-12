@@ -224,7 +224,7 @@ def test_decision_conflicts_go_through_the_small_model_judge(cell, monkeypatch):
     assert db.one("SELECT model FROM traces WHERE change_id='c-j' AND agent='broadcast'")["model"] == config.MODEL_TIERS["small"]
 
 
-def test_escalation_can_be_approved_and_merged(cell, monkeypatch):
+def test_escalation_can_be_approved_and_merged(cell, sandboxed, monkeypatch):
     """At the round limit the change escalates. A human can approve it anyway: a reason is required, the branch is
     merged, and what was overridden is recorded with the decision."""
     import uuid
