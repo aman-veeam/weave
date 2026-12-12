@@ -64,6 +64,8 @@ Agent loop (`WEAVE_AGENT_RUNTIME`):
 
   Governance is unchanged: every model call goes through the gateway and every file tool through the policy engine.
 
+  `WEAVE_BACKEND=demo` (the scripted model, no credentials) has no tool calling, so it defaults to `classic`.
+
 Tiers (from the design doc): small `claude-haiku-5-5`, default `claude-sonnet-5-5`, high `claude-opus-5-5`
 (planning for critical-risk changes).
 
@@ -81,6 +83,114 @@ uv run python -m pytest tests -q
 
 Maintenance: `python -m weave verify` (audit chain plus doc histories), `python -m weave prune --days 30`
 (events, traces and overlay graphs of finished changes; the audit chain is never pruned).
+
+## Run it on Kubernetes: one namespace per user
+
+Each user (tenant) gets their own namespace `weave-u-<user>` with their own WEAVE console, data, audit chain and
+model credential. Agent-written code runs in throwaway sandbox pods with no network, under gVisor where available.
+Tested on Rancher Desktop (k3s); the same Helm chart (`deploy/helm/weave-tenant`) targets GKE Sandbox.
+
+### One-time setup (Rancher Desktop)
+
+1. Rancher Desktop with Kubernetes enabled and the **containerd** engine (Preferences > Container Engine, or
+   `rdctl set --container-engine.name=containerd`). `kubectl` and `helm` on PATH.
+2. Build the two images into the cluster's image store:
+
+   ```powershell
+   rdctl shell sudo nerdctl --namespace k8s.io build -t weave-sandbox:py312 sandbox/
+   rdctl shell sudo nerdctl --namespace k8s.io build -t weave:dev .
+   ```
+
+   | Image | Runs | Contains |
+   |---|---|---|
+   | `weave:dev` | the WEAVE console, orchestrator and agents (trusted), one long-lived pod per tenant | WEAVE, its libraries and models, git, kubectl, Claude Code. One image for every model backend |
+   | `weave-sandbox:py312` | agent-written code: checks and tests (untrusted), one throwaway pod per check | Python and pytest only. No WEAVE, no credentials, no network |
+
+   Rebuild `weave:dev` after changing WEAVE's code, then restart a tenant (`login` does that) to pick it up.
+3. Add gVisor, so sandbox pods run in a user-space kernel instead of the node's (optional, recommended):
+
+   ```powershell
+   .\deploy\gvisor\setup-rancher.ps1   # pinned, checksum-verified; survives Rancher restarts; ends with a test pod
+   ```
+
+### Add users
+
+```powershell
+.\deploy\tenant.ps1 add alice                         # demo model: scripted, no credentials, no cost
+.\deploy\tenant.ps1 add bob -Backend claude-cli       # a real model through a Claude Code token (below)
+.\deploy\tenant.ps1 list                              # state, backend, sandbox runtime (gvisor or default)
+```
+
+New tenants use gVisor automatically when the cluster has it (`-SandboxRuntime none` turns it off).
+
+### Sign in
+
+```powershell
+.\deploy\tenant.ps1 login alice
+```
+
+This restarts alice's WEAVE for a fresh sign-in link, forwards a free local port (18765 and up) to her console and
+opens the browser. Click **Sign in**: the link works once, and the session cookie is per tenant, so several users
+can be signed in in one browser. The header shows **Signed in as alice**, and gate approvals and the audit trail use
+that name. Keep the window open while you work (Ctrl+C stops the port-forward); run `login` again for a new link.
+`-NoBrowser` only prints the link, and `-Port 18800` picks the local port.
+
+### Use a Claude Code token (no API key needed)
+
+1. On your machine, once: `claude setup-token`. It prints a long-lived token for your Claude subscription.
+2. Give it to a tenant, and paste it when asked (the input is hidden):
+
+   ```powershell
+   .\deploy\tenant.ps1 add bob -Backend claude-cli
+   ```
+
+   If `CLAUDE_CODE_OAUTH_TOKEN` is already set in your shell's environment, `tenant.ps1` uses it instead of asking.
+   Never put the token itself into a command: PowerShell keeps a history of what you type.
+3. Replace it later (for example after revoking it): `.\deploy\tenant.ps1 set-credential bob`.
+   With `-Backend anthropic` the same commands take an `ANTHROPIC_API_KEY` instead.
+
+Where the token goes: `tenant.ps1` sends it to kubectl on stdin, which stores it as the Secret `weave-model` in that
+tenant's namespace only. The pod gets it as the environment variable `CLAUDE_CODE_OAUTH_TOKEN`. It is never in the
+image, on a command line or in Helm's release history, and neither other tenants nor WEAVE's own service account can
+read it. A subscription token is personal: use it for your own tenant, not one shared with other people.
+
+### Test it
+
+1. **A change through every gate.** Sign in to a tenant, upload `demo/specs/pvc-single-restore.md`, approve G1 and
+   G2. With the demo model the change goes through one review round (the scripted reviewer sends it back once) and
+   reaches G3. The demo also tries a write outside its scope (`tests/sneaky.py`), which the policy engine denies.
+   The demo repo keeps what you merge at G3, so running the same spec again in that tenant escalates (nothing new to
+   test); add a fresh tenant for a clean run.
+2. **Watch the sandboxes** while the change runs. Each check is a throwaway pod; `gvisor` in RUNTIME means it ran
+   in the gVisor kernel:
+
+   ```powershell
+   kubectl get pods -A -l weave.io/role=sandbox -w -o custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,RUNTIME:.spec.runtimeClassName
+   ```
+3. **Isolation.** With two or more tenants:
+
+   ```powershell
+   .\deploy\verify-isolation.ps1      # PASS / FAIL per check, exit code 1 on any failure
+   ```
+
+   It checks, for every tenant and every pair of tenants: Pod Security "restricted", the network policies,
+   WEAVE's RBAC (sandbox pods only; no secrets, no policy or role changes, nothing cluster-wide), that a privileged
+   pod is rejected, console egress (HTTPS only), that a sandbox pod reaches nothing and runs in the gVisor kernel, no
+   access to another tenant's pods, volumes or console, and a separate audit key per tenant. `-Tenants alice,bob`,
+   `-SkipInternet` and `-SkipSandbox` narrow it.
+
+### Manage tenants
+
+```powershell
+.\deploy\tenant.ps1 suspend alice             # scale to zero, data kept
+.\deploy\tenant.ps1 resume alice
+.\deploy\tenant.ps1 remove alice              # uninstall WEAVE, keep the namespace, data and audit keys
+.\deploy\tenant.ps1 remove alice -DeleteData  # delete everything; asks you to type the user name first
+```
+
+Troubleshooting: `kubectl -n weave-u-<user> logs weave-0 -c weave` (console log),
+`kubectl -n weave-u-<user> get pods,pvc` and `.\deploy\tenant.ps1 list`. A "Bad or already used login link" means
+the link was used (or the pod restarted); run `login` again.
 
 ## Map to the design doc
 

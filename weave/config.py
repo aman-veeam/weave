@@ -51,8 +51,9 @@ PRICES = {  # USD per million tokens (input, output), list price Oct 2026
     "claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0)}
 MODEL_TIMEOUT_S = 600
 # Agent loop: "deep" (Deep Agents, default) or "classic" (JSON actions). Both run on either backend; "deep" gets
-# native tool calls and prompt caching only with "anthropic".
-AGENT_RUNTIME = os.environ.get("WEAVE_AGENT_RUNTIME", "deep")
+# native tool calls and prompt caching only with "anthropic". The demo backend scripts JSON actions and has no tool
+# calling, so it defaults to "classic".
+AGENT_RUNTIME = os.environ.get("WEAVE_AGENT_RUNTIME") or ("classic" if BACKEND == "demo" else "deep")
 MAX_REVIEW_ROUNDS = 3       # review loop: after this many rounds the change escalates to a human
 AGENT_MAX_STEPS = 30        # model turns per agent task
 PR_STALE_DAYS = 7           # an open GitHub PR with no activity this long gets a note and an audit event

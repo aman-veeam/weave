@@ -31,7 +31,7 @@ param(
     [string]$Backend = "demo",
 
     [string]$ImageRepository = "weave",
-    [string]$ImageTag,                 # default: dev, or dev-cli for -Backend claude-cli
+    [string]$ImageTag = "dev",         # one image for every backend
     [int]$Port = 0,                    # login: local port; 0 = first free one from 18765
     # add: RuntimeClass for sandbox pods. auto = "gvisor" if the cluster has it (deploy/gvisor), else the default;
     # none = the default runtime; anything else = that RuntimeClass, which must exist.
@@ -124,7 +124,6 @@ switch ($Command) {
     "add" {
         $ns = Get-TenantNamespace
         $tag = $ImageTag
-        if (-not $tag) { if ($Backend -eq "claude-cli") { $tag = "dev-cli" } else { $tag = "dev" } }
         $credential = $null
         if ($Backend -ne "demo") { $credential = Read-Credential $CredentialKeys[$Backend] }
 

@@ -3,16 +3,19 @@
 # Agent-written code never runs in this image: checks and tests run in the sandbox (sandbox/Dockerfile locally,
 # a gVisor sandbox pod on Kubernetes). With neither available, checks fail closed.
 #
-# Build one of the two images:
-#   docker build -t weave:dev .                      # model via ANTHROPIC_API_KEY (anthropic backend)
-#   docker build --target cli -t weave:dev-cli .     # model via Claude Code + CLAUDE_CODE_OAUTH_TOKEN (see cli stage)
+# One image for every model backend:
+#   docker build -t weave:dev .
+# The backend follows the credential you pass, or WEAVE_BACKEND: ANTHROPIC_API_KEY -> anthropic (SDK);
+# CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) -> claude-cli (Claude Code, which the image includes);
+# WEAVE_BACKEND=demo -> the scripted demo model, no credential. A subscription token is personal: for your own dev
+# use, never for a shared or multi-user deployment.
 #
 # 1. Create the repo each cell works on, in the SAME volume the console will use. cells.toml's demo cell expects
 #    /data/repos/k8s-restore; without it every change escalates with "repository folder not found".
 #   docker run --rm -v weave-data:/data -v weave-keys:/keys weave:dev demo-init
 # 2. Start the console, then open the one-time login link from `docker logs weave`:
 #   docker run -d --name weave -p 8765:8765 -v weave-data:/data -v weave-keys:/keys -e ANTHROPIC_API_KEY weave:dev
-#   docker run -d --name weave -p 8765:8765 -v weave-data:/data -v weave-keys:/keys -e CLAUDE_CODE_OAUTH_TOKEN weave:dev-cli
+#   docker run -d --name weave -p 8765:8765 -v weave-data:/data -v weave-keys:/keys -e CLAUDE_CODE_OAUTH_TOKEN weave:dev
 # Pass credentials by name (-e VAR) from your shell's environment; never type them into the command or the image.
 #
 # Mounts: /data = WEAVE_HOME (database, worktrees, repos, knowledge index); /keys = audit HMAC key and head anchor,
@@ -46,13 +49,21 @@ sys.exit('kubectl checksum mismatch') if got != want else open('/usr/local/bin/k
 # ---- runtime ------------------------------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS runtime
 # git: worktrees, commits and merges. tini: PID 1 that forwards signals and reaps git child processes.
+# curl: only to install Claude Code below.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git tini \
+ && apt-get install -y --no-install-recommends git tini curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --create-home --home-dir /home/weave --shell /usr/sbin/nologin weave \
  && mkdir -p /data /keys \
  && chown 10001:10001 /data /keys \
  && chmod 700 /keys
+# Claude Code, for the claude-cli backend: `claude -p` with every tool disabled, in an empty temp directory. Pinned,
+# installed as the runtime user, before WEAVE's code so a code change does not reinstall it.
+ARG CLAUDE_CODE_VERSION=2.1.334
+USER 10001
+RUN curl -fsSL https://claude.ai/install.sh | bash -s ${CLAUDE_CODE_VERSION} \
+ && /home/weave/.local/bin/claude --version
+USER root
 COPY --from=build /opt/venv /opt/venv
 COPY --from=build --chown=10001:10001 /opt/weave/models /opt/weave/models
 COPY --from=build /usr/local/bin/kubectl /usr/local/bin/kubectl
@@ -61,16 +72,17 @@ COPY policy.toml cells.toml ./
 COPY demo ./demo
 COPY weave ./weave
 
-# WEAVE_BACKEND=anthropic: the claude-cli backend needs a developer's local Claude Code login, which no container has.
-# Pass ANTHROPIC_API_KEY at run time. Never bake it in.
-ENV PATH=/opt/venv/bin:$PATH \
+# No WEAVE_BACKEND here: WEAVE picks anthropic when ANTHROPIC_API_KEY is set and claude-cli otherwise, and the
+# Helm chart sets it per tenant. Credentials are passed at run time, never baked in.
+ENV PATH=/opt/venv/bin:/home/weave/.local/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     WEAVE_HOME=/data \
     WEAVE_KEYS=/keys \
     WEAVE_MODELS=/opt/weave/models \
     WEAVE_BIND=0.0.0.0 \
-    WEAVE_BACKEND=anthropic
+    DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1
 
 USER 10001
 EXPOSE 8765
@@ -81,24 +93,3 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=60s \
     CMD ["python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), 2).close()"]
 ENTRYPOINT ["tini", "--", "python", "-m", "weave"]
 CMD ["web"]
-
-# ---- cli: the same image plus Claude Code, for one developer without an API key ------------------------------
-#   docker build --target cli -t weave:dev-cli .
-#   claude setup-token        (on your machine, once) then pass it: -e CLAUDE_CODE_OAUTH_TOKEN
-# Uses WEAVE's claude-cli backend: `claude -p` with every tool disabled, in an empty temp directory.
-# A subscription token is personal: for your own dev use, never for a shared or multi-user deployment.
-FROM runtime AS cli
-ARG CLAUDE_CODE_VERSION=2.1.334
-USER root
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
- && rm -rf /var/lib/apt/lists/*
-USER 10001
-RUN curl -fsSL https://claude.ai/install.sh | bash -s ${CLAUDE_CODE_VERSION} \
- && /home/weave/.local/bin/claude --version
-ENV PATH=/home/weave/.local/bin:$PATH \
-    WEAVE_BACKEND=claude-cli \
-    DISABLE_AUTOUPDATER=1 \
-    DISABLE_TELEMETRY=1
-
-# The default build (no --target) stays the plain image above.
-FROM runtime
