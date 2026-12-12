@@ -15,6 +15,7 @@ def main():
     w.add_argument("--port", type=int, default=8765)
     d = sub.add_parser("demo-init", help="create the demo Kubernetes repo and build its code graph")
     d.add_argument("--force", action="store_true")
+    d.add_argument("--if-missing", action="store_true", help="do nothing if the demo repo exists (for start-up scripts)")
     cc = sub.add_parser("cells-clone", help="clone the cells that have a url (RW-AMER-PROD-TEST repos) and build their graphs")
     cc.add_argument("--force", action="store_true", help="delete and re-clone existing ones")
     sub.add_parser("mcp", help="start the read-only knowledge MCP server (stdio) for Claude")
@@ -111,7 +112,7 @@ def main():
         run(a.port)
     elif a.cmd == "demo-init":
         from .demo import init
-        init(a.force)
+        init(a.force, a.if_missing)
     elif a.cmd == "cells-clone":
         from .demo import clone_cells
         clone_cells(a.force)

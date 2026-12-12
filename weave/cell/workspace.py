@@ -1,8 +1,12 @@
 """Git worktrees and file access for agents. Every path goes through _resolve so nothing escapes the worktree."""
+import io
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
 from pathlib import Path
@@ -21,6 +25,9 @@ class WorkspaceError(Exception):
 def git(cwd, *args, check=True) -> str:
     # quotepath=off: non-ASCII paths come back verbatim, not quoted (quoting defeated the deny filters).
     # fsmonitor=false: a repo config can never make WEAVE's own git calls run a command.
+    if not Path(cwd).is_dir():  # otherwise Popen's bare FileNotFoundError surfaces as an "Internal error"
+        hint = " Run `python -m weave demo-init` to create it." if Path(cwd).resolve().parent == config.REPOS.resolve() else ""
+        raise WorkspaceError(f"repository folder not found: {cwd}.{hint}")
     r = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
                         *args], cwd=cwd, capture_output=True, timeout=120)
     if check and r.returncode:
@@ -178,13 +185,134 @@ def _run_docker(cell: dict, wt: Path, cmd: list[str], extra) -> dict:
     return {"cmd": label, "code": r.returncode, "output": out[-6000:]}
 
 
+# ---- Kubernetes sandbox: one throwaway pod per check run, in WEAVE's own namespace ---------------------------------
+
+K8S_POD_START_S = 120               # image pull + scheduling; a slow start fails the check closed, never runs locally
+K8S_MAX_SNAPSHOT = 256 * 1024 * 1024
+K8S_SANDBOX_POLICY = "weave-sandbox-deny-all"  # the tenant chart creates it; without it sandbox pods could reach out
+_SA_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+
+
+def _k8s_namespace() -> str | None:
+    """WEAVE_NAMESPACE, else the pod's own namespace, else None (kubectl's current context: local development)."""
+    if os.environ.get("WEAVE_NAMESPACE"):
+        return os.environ["WEAVE_NAMESPACE"]
+    return _SA_NAMESPACE.read_text().strip() if _SA_NAMESPACE.is_file() else None
+
+
+def _kubectl(args: list[str], stdin: bytes | None = None, timeout: int = 60) -> subprocess.CompletedProcess:
+    ns = _k8s_namespace()
+    return subprocess.run(["kubectl", *(["--namespace", ns] if ns else []), *args], input=stdin, capture_output=True,
+                          timeout=timeout)
+
+
+def _tar(snap: Path) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for f in sorted(p for p in snap.rglob("*") if p.is_file()):
+            info = t.gettarinfo(str(f), f.relative_to(snap).as_posix())
+            info.uid = info.gid = 10001
+            info.uname = info.gname = ""
+            info.mode = 0o644
+            with open(f, "rb") as fh:
+                t.addfile(info, fh)
+    return buf.getvalue()
+
+
+def _k8s_pod(cell: dict, name: str) -> dict:
+    deadline = config.CHECK_TIMEOUT_S + K8S_POD_START_S + 60  # Kubernetes kills the pod even if WEAVE dies mid-run
+    env = {"PYTHONDONTWRITEBYTECODE": "1", "HOME": "/tmp", **(cell.get("env") or {})}
+    spec = {
+        "restartPolicy": "Never",
+        "automountServiceAccountToken": False,  # agent code gets no credentials for the Kubernetes API
+        "enableServiceLinks": False,            # and no list of the namespace's services in its environment
+        "activeDeadlineSeconds": deadline,
+        "terminationGracePeriodSeconds": 0,
+        "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001, "fsGroup": 10001,
+                            "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [{
+            "name": "sandbox", "image": cell.get("sandbox_image", "weave-sandbox:py312"), "imagePullPolicy": "IfNotPresent",
+            "command": ["sleep", str(deadline)], "workingDir": "/work",
+            "env": [{"name": str(k), "value": str(v)} for k, v in env.items()],
+            "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
+                          "limits": {"cpu": "2", "memory": "1Gi", "ephemeral-storage": "1Gi"}},
+            "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                "capabilities": {"drop": ["ALL"]}},
+            # One throwaway volume, mounted twice: /stage is where the snapshot is unpacked, /work is the same files
+            # read-only, where the command runs (as the Docker sandbox mounts the worktree).
+            "volumeMounts": [{"name": "work", "mountPath": "/stage"},
+                             {"name": "work", "mountPath": "/work", "readOnly": True},
+                             {"name": "tmp", "mountPath": "/tmp"}]}],
+        "volumes": [{"name": "work", "emptyDir": {"sizeLimit": "512Mi"}},
+                    {"name": "tmp", "emptyDir": {"sizeLimit": "256Mi"}}],
+    }
+    runtime = cell.get("sandbox_runtime_class") or os.environ.get("WEAVE_SANDBOX_RUNTIME_CLASS")
+    if runtime:  # "gvisor" on GKE Sandbox node pools: a user-space kernel between agent code and the node
+        spec["runtimeClassName"] = runtime
+    labels = {"app.kubernetes.io/name": "weave-sandbox", "app.kubernetes.io/part-of": "weave",
+              "weave.io/role": "sandbox", "weave.io/cell": re.sub(r"[^A-Za-z0-9_.-]", "-", cell["id"])[:63]}
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "labels": labels}, "spec": spec}
+
+
+def _run_k8s(cell: dict, snap: Path, cmd: list[str], extra) -> dict:
+    """Run agent-written code in a throwaway pod: no network (a deny-all NetworkPolicy must exist, or nothing runs),
+    no service-account token, read-only root, unprivileged, no capabilities, CPU/memory/disk limits, a hard deadline.
+    The clean snapshot is streamed in; nothing of WEAVE's (database, keys, other changes) is mounted. Fails closed:
+    no kubectl, no API access, no policy or a pod that will not start means the check fails, never a local run."""
+    label = "[k8s] " + " ".join(cmd + list(extra))
+
+    def unavailable(why: str) -> dict:
+        return {"cmd": label, "code": -1, "output": f"sandbox unavailable (checks fail closed): {why}"[-6000:]}
+
+    policy = cell.get("sandbox_network_policy", K8S_SANDBOX_POLICY)
+    payload = _tar(snap)
+    if len(payload) > K8S_MAX_SNAPSHOT:
+        return unavailable(f"snapshot is {len(payload) // 2**20} MiB, over the {K8S_MAX_SNAPSHOT // 2**20} MiB limit")
+    name = f"weave-sbx-{uuid.uuid4().hex[:12]}"
+    argv = [a.replace("{python}", "python") for a in cmd] + list(extra)
+    script = 'tar -x -f - -C /stage && cd /work && exec "$@"'  # unpack, then run on the read-only mount
+    created = False
+    try:
+        r = _kubectl(["get", "networkpolicy", policy, "-o", "name"])
+        if r.returncode:
+            return unavailable(f"NetworkPolicy {policy} not found, so the sandbox would have network access. "
+                               + r.stderr.decode("utf-8", "replace").strip())
+        r = _kubectl(["create", "-f", "-"], json.dumps(_k8s_pod(cell, name)).encode())
+        if r.returncode:
+            return unavailable("could not create the sandbox pod: " + r.stderr.decode("utf-8", "replace").strip())
+        created = True
+        r = _kubectl(["wait", "--for=condition=Ready", f"pod/{name}", f"--timeout={K8S_POD_START_S}s"],
+                     timeout=K8S_POD_START_S + 30)
+        if r.returncode:
+            st = _kubectl(["get", "pod", name, "-o", "jsonpath={.status.containerStatuses[0].state}"])
+            return unavailable(f"sandbox pod did not start: {r.stderr.decode('utf-8', 'replace').strip()} "
+                               + st.stdout.decode("utf-8", "replace"))
+        r = _kubectl(["exec", "-i", name, "-c", "sandbox", "--", "sh", "-c", script, "sh", *argv], payload,
+                     timeout=config.CHECK_TIMEOUT_S)
+        return {"cmd": label, "code": r.returncode, "output": (r.stdout + r.stderr).decode("utf-8", "replace")[-6000:]}
+    except FileNotFoundError:
+        return unavailable("kubectl is not installed")
+    except subprocess.TimeoutExpired:
+        return {"cmd": label, "code": -1, "output": f"timed out after {config.CHECK_TIMEOUT_S}s (sandbox pod deleted)"}
+    finally:
+        if created:
+            try:
+                _kubectl(["delete", "pod", name, "--ignore-not-found", "--wait=false", "--grace-period=0"], timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass  # activeDeadlineSeconds still ends it
+
+
 def run_in_cell(cell: dict, wt: Path, cmd: list[str], extra=()) -> dict:
     """Every check and test run goes through here, so the cell's sandbox setting cannot be bypassed. It runs on a
-    clean snapshot, never the live worktree. A cell without an explicit sandbox setting gets Docker (fail closed)."""
+    clean snapshot, never the live worktree. A cell without an explicit sandbox setting gets Docker (fail closed).
+    sandbox = "docker" (a throwaway container), "k8s" (a throwaway pod, for WEAVE running in a cluster) or "local"."""
     snap = snapshot(wt)
     try:
-        if cell.get("sandbox", "docker") == "local":
+        mode = cell.get("sandbox", "docker")
+        if mode == "local":
             return run_command(snap, cmd, extra, cell.get("env"))
+        if mode == "k8s":
+            return _run_k8s(cell, snap, cmd, extra)
         return _run_docker(cell, snap, cmd, extra)
     finally:
         shutil.rmtree(snap, ignore_errors=True)

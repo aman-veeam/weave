@@ -1,0 +1,79 @@
+# One WEAVE tenant = one release in its own namespace. Install it into a namespace that enforces the Pod Security
+# "restricted" profile (deploy/tenant.ps1 creates it that way); the chart refuses any other namespace.
+
+# The person this tenant belongs to. Empty: taken from the namespace (weave-u-<user>). WEAVE names them in gate
+# approvals, the audit trail and Approved-by trailers, and shows "Signed in as <user>" in the console.
+user: ""
+
+image:
+  repository: weave
+  tag: dev            # dev-cli for model.backend = claude-cli
+  pullPolicy: IfNotPresent
+
+# Scale the tenant to zero without touching its data (helm upgrade --set suspended=true).
+suspended: false
+
+model:
+  # demo: scripted, no credentials, zero cost. claude-cli: Claude Code with CLAUDE_CODE_OAUTH_TOKEN (personal dev use
+  # only, image tag dev-cli). anthropic: ANTHROPIC_API_KEY.
+  backend: demo
+  # Secret in this namespace holding ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN. Create it with kubectl, not with
+  # Helm values: Helm keeps every value in its release history.
+  secretName: weave-model
+
+# Create the demo repo (demo-init --if-missing) before the console starts. It survives restarts on the data volume.
+demoRepo: true
+
+sandbox:
+  image: weave-sandbox:py312
+  runtimeClassName: ""   # "gvisor" on GKE Sandbox node pools
+
+console:
+  port: 8765
+  allowedHosts: []       # extra Host headers the console answers to, e.g. an ingress hostname
+
+storage:
+  storageClassName: ""   # the cluster default
+  dataSize: 5Gi          # WEAVE_HOME: database, worktrees, repos, knowledge index
+  keysSize: 64Mi         # audit HMAC key and head anchor, kept apart from the data
+
+resources:
+  requests: {cpu: 250m, memory: 1Gi}
+  limits: {cpu: "2", memory: 3Gi}
+
+quota:
+  enabled: true
+  pods: "10"
+  requestsCpu: "4"
+  requestsMemory: 8Gi
+  limitsCpu: "8"
+  limitsMemory: 12Gi
+  storage: 20Gi
+  pvcs: "4"
+
+networkPolicy:
+  # Ingress to the console only from these namespaces (the ingress controller; kube-system runs Traefik on k3s).
+  # kubectl port-forward is not affected.
+  ingressFromNamespaces: [kube-system]
+  # Console egress, besides DNS: model API and git over HTTPS (443), Kubernetes API for sandbox pods (443/6443).
+  egressTcpPorts: [443, 6443]
+
+# The cells this tenant works on (cells.toml). Rendered with tpl, so it may use chart values.
+cells: |
+  [cells.k8s-linux]
+  workload = "Kubernetes"
+  platform = "Linux agent"
+  repo = "@data/repos/k8s-restore"
+  base_branch = "main"
+  max_level = 3
+  public_api = ["src/restore/api.py"]
+  security_sensitive = ["**/auth/**", "**/crypto/**"]
+  checks = [["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]]
+  test_command = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+  env = { PYTHONPATH = "src" }
+  sandbox = "k8s"
+  sandbox_image = "{{ .Values.sandbox.image }}"
+
+  [cells.k8s-linux.scope]
+  development = ["src/**"]
+  test = ["tests/**"]

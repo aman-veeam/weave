@@ -120,7 +120,12 @@ def _anthropic(model, system, messages):
     return "".join(b.text for b in resp.content if b.type == "text"), tin, tout, cost
 
 
-BACKENDS = {"claude-cli": _claude_cli, "anthropic": _anthropic}
+def _demo(model, system, messages):
+    from .demo_model import demo  # scripted, offline, zero cost: WEAVE_BACKEND=demo
+    return demo(model, system, messages)
+
+
+BACKENDS = {"claude-cli": _claude_cli, "anthropic": _anthropic, "demo": _demo}
 
 CACHE = {"type": "ephemeral"}
 

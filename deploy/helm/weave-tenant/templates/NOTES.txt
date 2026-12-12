@@ -1,0 +1,11 @@
+WEAVE tenant "{{ .Release.Namespace }}" (model backend: {{ .Values.model.backend }}{{ if .Values.suspended }}, SUSPENDED{{ end }}).
+
+Sign in (restarts the pod for a fresh one-time link, forwards a free local port, opens the browser):
+  .\deploy\tenant.ps1 login {{ trimPrefix "weave-u-" .Release.Namespace }}
+By hand: kubectl -n {{ .Release.Namespace }} logs weave-0 -c weave   (prints the port-forward and link to use)
+{{- if ne .Values.model.backend "demo" }}
+
+The model credential is read from Secret "{{ .Values.model.secretName }}" in this namespace (created outside Helm).
+{{- end }}
+
+Data and audit keys live on PVCs data-weave-0 and keys-weave-0; helm uninstall keeps them.

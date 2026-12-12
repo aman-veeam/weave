@@ -1,0 +1,10 @@
+# Sandbox pods ask for this RuntimeClass (chart value sandbox.runtimeClassName=gvisor). The "runsc" handler is the
+# containerd runtime that deploy/gvisor/gvisor.start registers on Rancher Desktop. GKE Sandbox node pools create a
+# RuntimeClass of the same name themselves: do not apply this file there.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+  labels:
+    app.kubernetes.io/part-of: weave
+handler: runsc

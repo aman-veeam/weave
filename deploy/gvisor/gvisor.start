@@ -1,0 +1,35 @@
+#!/bin/sh
+# Rancher Desktop provisioning script, installed by deploy/gvisor/setup-rancher.ps1 (runs as root at every VM start): adds gVisor (runsc) to the containerd that
+# k3s uses, for the RuntimeClass "gvisor" that WEAVE sandbox pods ask for. Binaries: ./gvisor (pinned, SHA-512 checked
+# when downloaded; see gvisor/VERSION). Rancher rewrites /etc/containerd/config.toml when it starts containerd, so this
+# adds the runtime now and keeps re-adding it (restarting containerd) for a few minutes if the file is rewritten.
+SRC="$(dirname "$0")/gvisor"
+CONF=/etc/containerd/config.toml
+LOG=/var/log/gvisor-provision.log
+install -m 0755 "$SRC/runsc" "$SRC/containerd-shim-runsc-v1" /usr/local/bin/ || { echo "gvisor: binaries missing in $SRC" >>"$LOG"; exit 0; }
+# runsc starts its sentry and gofers from gvisor-bin/ next to itself
+mkdir -p /usr/local/bin/gvisor-bin && install -m 0755 "$SRC"/gvisor-bin/* /usr/local/bin/gvisor-bin/
+
+add_runtime() {
+  [ -f "$CONF" ] || return 1
+  grep -q 'runtimes.runsc' "$CONF" && return 1
+  cat >>"$CONF" <<'TOML'
+
+# gVisor, added by provisioning/gvisor.start
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+  runtime_type = "io.containerd.runsc.v1"
+TOML
+  echo "$(date) gvisor: runtime added to $CONF" >>"$LOG"
+}
+
+add_runtime
+(
+  i=0
+  while [ $i -lt 60 ]; do
+    if add_runtime && pidof containerd >/dev/null; then
+      rc-service containerd restart >>"$LOG" 2>&1 && echo "$(date) gvisor: containerd restarted" >>"$LOG"
+    fi
+    i=$((i + 1)); sleep 5
+  done
+) >/dev/null 2>&1 &
+exit 0
