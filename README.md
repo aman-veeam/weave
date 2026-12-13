@@ -23,14 +23,51 @@ Low-risk changes take the fast lane: G1 and G2 become one approval.
 ## Run it on the RW-WEAVE-PROD-TEST repos
 
 ```powershell
-.\scripts\run-weave.ps1 -Setup   # first time: sandbox images, clone auth-service and data-pipeline, code graphs, design docs, RAG index
-.\scripts\run-weave.ps1          # every day: Postgres, migrations, console (open the printed link once)
+.\scripts\run-weave.ps1 -All     # first time, everything: setup + RAG index + OPA, then the console opens in your browser
+.\scripts\run-weave.ps1 -Setup   # first time without OPA: sandbox images, models, clone cells, code graphs, design docs, RAG index
+.\scripts\run-weave.ps1          # every day: Postgres, migrations, health check, console
+.\scripts\run-weave.ps1 -Check   # start the services and run the health check only
+.\scripts\run-weave.ps1 -Stop    # stop Postgres and OPA (data is kept)
 ```
+
+The script checks tools, disk and whether you are behind `main`, starts Postgres (and OPA with `-Opa`), runs a health
+check (`rag-status` and the audit-chain `verify`), then starts the console and opens its one-time login link. Add
+`-NoBrowser` to print the link instead. `-K8s -User <name>` builds the image and adds a Kubernetes tenant through
+`deploy\tenant.ps1` (it asks before touching the cluster; that tenant has no RAG database).
 
 It uses the live cells in `cells.rw-weave.toml` (`WEAVE_CELLS`); `-Ingest` re-indexes the repos first and `-Opa`
 switches to the OPA policy engine. A cell whose tests need packages gets its own sandbox image
 (`sandbox/Dockerfile.requirements`), because the sandbox has no network at run time. G3 for these cells is the pull
 request review on GitHub.
+
+## Run it on Kubernetes, one WEAVE per user (pick the user on a web page)
+
+```powershell
+.\scripts\weave-up.ps1                              # first run builds everything; later runs just open the page
+.\scripts\weave-up.ps1 -Users github,rapid-workload # which users to make sure exist (default: github, rapid-workload, azure-workload)
+.\scripts\weave-up.ps1 -Rebuild                     # rebuild weave:dev and reload it into the cluster
+```
+
+One command does all of this, and it is safe to repeat (finished steps are skipped):
+
+1. Checks Docker, kubectl, Helm, kind and a working Python 3.9+ (the Microsoft Store `python` stub does not count).
+2. Builds `weave:dev` and `weave-sandbox:py312` if they are missing.
+3. Creates a local kind cluster (`kind-weave`), loads the images into it and switches kubectl to it. It never uses
+   another context, so it cannot touch a shared cluster.
+4. Adds each missing user with `deploy\tenant.ps1 add` (the demo model: scripted, no credentials, no cost).
+5. Starts the user page at http://127.0.0.1:8770 (`-Port` changes it, `-NoBrowser` stops it opening).
+
+On the page, each user is a card. Click **Open** and you land in that user's WEAVE, already signed in. **Add user**
+creates another one. Each user is a separate namespace (`weave-u-<user>`) with its own data, audit keys and approvals.
+
+Good to know:
+- Open restarts that user's pod, because a sign-in link works once. A change in progress resumes after the restart.
+- Keep the window open: the page holds the port-forwards to the users you opened.
+- The page listens on 127.0.0.1 only, checks the Host header and uses a CSRF token. There are no accounts: whoever
+  reaches the page can open any user. Real sign-in (OIDC/SSO) is not built.
+- These users have the demo cell only and no RAG database. For RAG use `run-weave.ps1` above.
+- The pieces: `deploy/launcher.py` (the page), `deploy/tenant.ps1` (add, list, login, suspend, resume, remove),
+  `deploy/helm/weave-tenant/` (the chart), `deploy/gvisor/` (optional gVisor sandboxes on Rancher Desktop).
 
 ## Run the demo
 
