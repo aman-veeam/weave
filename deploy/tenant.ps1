@@ -68,6 +68,8 @@ function Stop-ProcessTree([int]$ProcessId) {
 
 function Get-TenantNamespace {
     if (-not $User) { throw "Name the user, for example: tenant.ps1 $Command alice" }
+    # Kubernetes names are lowercase only, so accept any case and turn spaces and underscores into dashes.
+    $script:User = ($User.Trim().ToLower() -replace '[\s_]+', '-')
     if ($User -notmatch '^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$') {
         throw "User '$User' must be lowercase letters, digits and dashes (at most 40), starting and ending with a letter or digit."
     }

@@ -6,6 +6,7 @@
   .\scripts\weave-up.ps1                                   # first run builds everything; later runs just open the page
   .\scripts\weave-up.ps1 -Users github,rapid-workload      # which users to make sure exist
   .\scripts\weave-up.ps1 -Rebuild                          # rebuild weave:dev and reload it into the cluster
+  .\scripts\weave-up.ps1 -Remove test                      # delete user "test" with its data first (asks you to type the name)
 
 .NOTES
   Uses a local kind cluster (default name "weave", context kind-weave) and always switches kubectl to it, so it never
@@ -16,6 +17,7 @@ param(
     [string[]]$Users = @("github", "rapid-workload", "azure-workload"),
     [string]$ClusterName = "weave",
     [int]$Port = 8770,
+    [string[]]$Remove = @(),      # users to delete first, with their data (tenant.ps1 remove <user> -DeleteData)
     [switch]$Rebuild,
     [switch]$NoBrowser
 )
@@ -83,6 +85,20 @@ foreach ($tag in "weave:dev", "weave-sandbox:py312") {
         Write-Host "Loading $tag..."
         Run $kind @("load", "docker-image", $tag, "--name", $ClusterName)
     } else { Write-Host "$tag is already in the cluster." }
+}
+
+function Get-CleanName([string]$n) { return ($n.Trim().ToLower() -replace '[\s_]+', '-') }   # Kubernetes names are lowercase only
+$Users = @($Users | ForEach-Object { Get-CleanName $_ } | Select-Object -Unique)
+$Remove = @($Remove | ForEach-Object { Get-CleanName $_ } | Select-Object -Unique)
+
+if ($Remove.Count) {
+    Step "Removing users and their data"
+    foreach ($u in $Remove) {
+        if ((Quiet kubectl @("get", "namespace", "weave-u-$u")).Ok) {
+            Run powershell.exe @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "deploy\tenant.ps1", "remove", $u, "-DeleteData")
+        } else { Write-Host "$u does not exist." }
+    }
+    $Users = @($Users | Where-Object { $Remove -notcontains $_ })   # do not add back what was just removed
 }
 
 Step "Users"
