@@ -31,6 +31,7 @@ dependencies = [
 
 [tool.uv]
 package = false
+link-mode = "copy"  # nltk's pathsec refuses hardlinked data files (st_nlink > 1), which uv's default mode creates
 
 [tool.pytest.ini_options]
 markers = ["models: loads the real Qwen models (slow on CPU); deselect with -m 'not models'"]

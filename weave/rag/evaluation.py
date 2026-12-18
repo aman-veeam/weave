@@ -63,12 +63,16 @@ def load_golden(path: Path) -> list[GoldenQuestion]:
     return out
 
 
-def evaluate(retriever: KnowledgeRetriever, questions: list[GoldenQuestion], label: str, k: int = 10) -> EvalResult:
+def evaluate(retriever: KnowledgeRetriever, questions: list[GoldenQuestion], label: str, k: int = 10,
+             scope: list[str] | None = None) -> EvalResult:
+    """scope: search each question in its own repo when it names one, else in these repos (as a cell searches its
+    repo). None searches everything."""
     result = EvalResult(label)
     ctx = AccessContext(caller="evaluation")
     for q in questions:
         t = time.perf_counter()
-        hits = retriever.search(q.question, ctx, k=k)
+        repos = None if scope is None else ([q.repo] if q.repo else scope)
+        hits = retriever.search(q.question, ctx, repos=repos, k=k)
         result.latencies_s.append(time.perf_counter() - t)
         result.ranks[q.question] = next((i for i, h in enumerate(hits, 1) if q.matches(h.repo, h.branch, h.path)), None)
     return result
