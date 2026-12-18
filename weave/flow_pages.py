@@ -1,4 +1,4 @@
-"""Live 3D flow of one change: the LangGraph change graph drawn as blocks, showing which agent is running now and
+"""Live flow of one change: the LangGraph change graph drawn as blocks, showing which agent is running now and
 what can happen next. Server-rendered SVG (the console runs without JavaScript); CSS animates the running block and
 the edges leading to the next nodes. Positions come from the graph's thread (LangGraph checkpoint) when there is one,
 and from the change's status otherwise."""
@@ -7,9 +7,10 @@ import time
 from fastapi.responses import HTMLResponse
 
 from . import db
+from . import web as _web
 from .web import _badge, _page, app, e
 
-W, H, DX, DY = 124, 46, 12, -8  # block front face, and the depth offset that gives it a top and a side
+W, H = 124, 46  # block size
 
 # node: (x, y, label, kind) on the same layout as the architecture page. kind: agent | step | gate | end
 NODES = {
@@ -43,7 +44,7 @@ EDGES = [
     ("intake", "gate_g1", ["M222 110 H374"], (298, 102, "standard risk", "middle")),
     ("intake", "fast_plan", ["M160 133 V190 H234"], (168, 168, "low risk", "start")),
     ("fast_plan", "gate_g1", ["M362 190 H440 V137"], None),
-    ("gate_g1", "plan", ["M502 110 H554"], (536, 102, "approve", "middle")),
+    ("gate_g1", "plan", ["M502 110 H554"], (528, 102, "approve", "middle")),
     ("plan", "gate_g2", ["M682 110 H734"], None),
     ("gate_g1", "intake", ["M420 80 C420 44 180 44 180 75"], (300, 46, "answers, new CIS", "middle")),
     ("gate_g2", "plan", ["M800 80 C800 48 640 48 640 75"], (720, 50, "send back", "middle")),
@@ -220,28 +221,40 @@ def state(ch: dict) -> dict:
 
 # ---- drawing -----------------------------------------------------------------------------------------------------
 
-def _block(n: str, st: str, sub: str, label: str, rag: bool = False) -> str:
-    x, y, _, kind = NODES[n]
-    if kind == "end":
-        r = 12 if n == "end" else 9
-        return (f'<g class="fl-node fl-{st}"><ellipse class="fl-shadow" cx="{x + 4}" cy="{y + r + 4}" rx="{r + 4}" ry="4"/>'
-                f'<circle class="fl-f" cx="{x}" cy="{y}" r="{r}"/><text class="fl-sub" x="{x}" y="{y + r + 20}" '
-                f'text-anchor="middle">{e(label)}</text></g>')
-    x0, y0, x1, y1 = x - W // 2, y - H // 2, x + W // 2, y + H // 2
-    top = f"{x0},{y0} {x0 + DX},{y0 + DY} {x1 + DX},{y0 + DY} {x1},{y0}"
-    side = f"{x1},{y0} {x1 + DX},{y0 + DY} {x1 + DX},{y1 + DY} {x1},{y1}"
-    return (f'<g class="fl-node fl-{kind} fl-{st}"><ellipse class="fl-shadow" cx="{x + 6}" cy="{y1 + 7}" rx="{W // 2 + 4}" ry="6"/>'
-            f'<g class="fl-lift"><polygon class="fl-s" points="{side}"/><polygon class="fl-t" points="{top}"/>'
-            f'<rect class="fl-f" x="{x0}" y="{y0}" width="{W}" height="{H}" rx="3"/>'
-            f'<text class="fl-name" x="{x}" y="{y - 3}" text-anchor="middle">{e(label)}</text>'
-            f'<text class="fl-sub" x="{x}" y="{y + 13}" text-anchor="middle">{e(sub)}</text>' + (
-                f'<a href="/rag"><g class="fl-rag"><title>This agent can search the approved design docs (RAG)</title>'
-                f'<rect x="{x0 - 6}" y="{y0 - 6}" width="26" height="13" rx="6.5"/>'
-                f'<text x="{x0 + 7}" y="{y0 + 3.5}" text-anchor="middle">RAG</text></g></a>' if rag else "") + '</g></g>')
-
-
 SUB = {"done": "done", "run": "running", "wait": "waiting for you", "next": "next", "skip": "skipped", "idle": "",
        "fail": "stopped here"}
+IDLE_SUB = {"agent": "agent", "gate": "human approval", "step": "automatic"}
+TONE = {"run": "info", "wait": "human", "fail": "bad", "done": "ok"}
+
+
+def _icon(st: str, cx: float, cy: float) -> str:
+    """Status glyph on the left of a block."""
+    g = {"done": '<circle class="fl-i-bg" r="8"/><path class="fl-i-fg" d="M-3.6 0.2l2.6 2.6l4.8-5"/>',
+         "run": '<circle class="fl-i-ring" r="8"/><circle class="fl-spin" r="8"/>',
+         "wait": '<circle class="fl-i-bg" r="8"/><path class="fl-i-fg" d="M-2.2 -3.2v6.4M2.2 -3.2v6.4"/>',
+         "fail": '<circle class="fl-i-bg" r="8"/><path class="fl-i-fg" d="M-3 -3l6 6M3 -3l-6 6"/>',
+         "next": '<circle class="fl-i-hollow fl-i-dash" r="7.5"/><path class="fl-i-arrow" d="M-2.5 -3l4 3l-4 3"/>',
+         }.get(st, '<circle class="fl-i-hollow" r="7.5"/>')
+    return f'<g class="fl-icon" transform="translate({cx} {cy})">{g}</g>'
+
+
+def _block(n: str, st: str, sub: str, label: str, rag: bool = False) -> str:
+    x, y, _, kind = NODES[n]
+    tip = f"{label}: {SUB.get(st) or IDLE_SUB.get(kind, '')}. Click for details."
+    if kind == "end":
+        r = 12 if n == "end" else 9
+        return (f'<a class="fl-node fl-end fl-{st} n-{n}" href="#fl-d-{n}" aria-label="{e(tip)}"><title>{e(tip)}</title>'
+                f'<circle class="fl-ring-c" cx="{x}" cy="{y}" r="{r + 5}"/><circle class="fl-f" cx="{x}" cy="{y}" r="{r}"/>'
+                f'<text class="fl-sub" x="{x}" y="{y + r + 20}" text-anchor="middle">{e(label)}</text></a>')
+    x0, y0, x1, y1 = x - W // 2, y - H // 2, x + W // 2, y + H // 2
+    return (f'<a class="fl-node fl-{kind} fl-{st} n-{n}" href="#fl-d-{n}" aria-label="{e(tip)}"><title>{e(tip)}</title>'
+            f'<rect class="fl-ring" x="{x0 - 4}" y="{y0 - 4}" width="{W + 8}" height="{H + 8}" rx="12"/>'
+            f'<rect class="fl-f" x="{x0}" y="{y0}" width="{W}" height="{H}" rx="8"/>' + _icon(st, x0 + 15, y) +
+            f'<text class="fl-name" x="{x0 + 29}" y="{y - 3}">{e(label)}</text>'
+            f'<text class="fl-sub" x="{x0 + 29}" y="{y + 12}">{e(sub)}</text></a>' + (
+                f'<a class="fl-rag-link" href="/rag"><g class="fl-rag"><title>This agent can search the approved design docs (RAG)</title>'
+                f'<rect x="{x1 - 24}" y="{y0 - 7}" width="30" height="14" rx="7"/>'
+                f'<text x="{x1 - 9}" y="{y0 + 3}" text-anchor="middle">RAG</text></g></a>' if rag else ""))
 
 
 def svg(ch: dict, s: dict) -> str:
@@ -250,10 +263,10 @@ def svg(ch: dict, s: dict) -> str:
            '<defs>' + "".join(f'<marker id="fl-ah-{k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" '
                               f'orient="auto-start-reverse"><path class="fl-ah-{k}" d="M0 0L10 5L0 10z"/></marker>'
                               for k in ("idle", "done", "go")) + '</defs>',
-           '<polygon class="fl-floor" points="8,232 18,226 952,226 942,232"/><rect class="fl-zone" x="8" y="2" width="934" height="230" rx="4"/>',
-           '<polygon class="fl-floor" points="150,612 160,606 1150,606 1140,612"/><rect class="fl-zone" x="150" y="250" width="990" height="362" rx="4"/>',
-           '<text class="fl-zl" x="20" y="222">Spec and plan</text>',
-           f'<text class="fl-zl" x="1128" y="602" text-anchor="end">Build and review loop · round {ch["round"] + 1}</text>']
+           '<rect class="fl-zone" x="8" y="2" width="934" height="230" rx="10"/>',
+           '<rect class="fl-zone" x="150" y="250" width="990" height="362" rx="10"/>',
+           '<text class="fl-zl" x="22" y="220">SPEC AND PLAN</text>',
+           f'<text class="fl-zl" x="1126" y="600" text-anchor="end">BUILD AND REVIEW LOOP · ROUND {ch["round"] + 1}</text>']
     for a, b, paths, lab in EDGES:
         sa, sb = nodes.get(a), nodes.get(b)
         if a in s["now"] and b in s["next"]:
@@ -263,23 +276,58 @@ def svg(ch: dict, s: dict) -> str:
             cls = "done"
         else:
             cls = "idle"
+        ends = f"ef-{a} et-{b}"
         for i, d in enumerate(paths):
             arrow = f' marker-end="url(#fl-ah-{cls})"' if i == len(paths) - 1 else ""
-            out.append(f'<path class="fl-ed fl-ed-{cls}" d="{d}"{arrow}/>')
+            out.append(f'<path class="fl-ed fl-ed-{cls} {ends}" d="{d}"{arrow}/>')
         if lab:
-            out.append(f'<text class="fl-el fl-el-{cls}" x="{lab[0]}" y="{lab[1]}" text-anchor="{lab[3]}">{e(lab[2])}</text>')
+            out.append(f'<text class="fl-el fl-el-{cls} {ends}" x="{lab[0]}" y="{lab[1]}" text-anchor="{lab[3]}">{e(lab[2])}</text>')
     end_label = {"rejected": "Rejected", "approved": "Approved", "pr_open": "PR open"}.get(ch["status"], "Merged")
     from .rag_pages import rag_nodes
     rag = rag_nodes()
-    for n in sorted(NODES, key=lambda k: (NODES[k][1], NODES[k][0])):  # back to front
+    for n in sorted(NODES, key=lambda k: (NODES[k][1], NODES[k][0])):
         st = nodes[n]
-        sub = SUB[st]
+        sub = SUB[st] or IDLE_SUB.get(NODES[n][3], "")
         runs = s["runs"].get(n)
         if runs and st == "run":
             sub = f"running · step {runs[0]['steps'] + 1}"
         out.append(_block(n, st, sub, end_label if n == "end" else NODES[n][2], n in rag))
     out.append("</svg>")
     return "".join(out)
+
+
+def css() -> str:
+    """Hover and selection rules, one set per node: the console's CSP allows no script and no inline style."""
+    r = []
+    for n in NODES:
+        hov = f".flow3d:has(.n-{n}:hover)", f".flow3d:has(.n-{n}:focus-visible)"
+        r.append(",".join(f"{h} path.{k}-{n}" for h in hov for k in ("ef", "et")) +
+                 "{stroke:#01804A;stroke-width:2.6;stroke-dasharray:none;animation:none}")
+        r.append(",".join(f"{h} text.{k}-{n}" for h in hov for k in ("ef", "et")) + "{fill:#01804A;font-weight:700}")
+        r.append(f".fl-card:has(#fl-d-{n}:target) .n-{n} .fl-ring,.fl-card:has(#fl-d-{n}:target) .n-{n} .fl-ring-c{{opacity:1}}")
+        r.append(f".fl-card:has(#fl-d-{n}:target) .fl-default{{display:none}}#fl-d-{n}:target{{display:block}}")
+    return "\n".join(r)
+
+
+def details(ch: dict, s: dict) -> str:
+    """One hidden pane per block, shown by :target when its block is clicked, plus a default hint."""
+    panes = ['<div class="fl-default">Click a step in the diagram to see what it does, what it is doing now and where it can '
+             'go next. Hover a step to trace its connections.</div>']
+    for n, (_, _, label, kind) in NODES.items():
+        st = s["nodes"][n]
+        runs = "".join(
+            f'<div class="fl-run"><a href="/run/{r["id"]}">{e(r["agent"])} · {e(r["task"])}</a> '
+            f'<span class="muted">{e(r["model"])} · L{r["level"]} · step {r["steps"] + 1} · {_ago(r["started"])}</span>'
+            f'<br><span class="small">{e(r["last_action"][:200]) or "starting"}</span></div>' for r in s["runs"].get(n, []))
+        nxt = "".join(f'<li><span class="muted">{e(c)}</span> → <a href="#fl-d-{m}">{e(NODES[m][2])}</a></li>'
+                      for c, m in _then(n, ch, s["fast"]) if s["nodes"].get(m) != "skip")
+        what = {"agent": "AI agent", "gate": "Human gate", "step": "Automatic step", "end": "Start / finish"}[kind]
+        panes.append(
+            f'<div class="fl-pane" id="fl-d-{n}"><div class="fl-ph"><b>{e(label)}</b> <span class="fl-kind">{what}</span> '
+            f'{_badge(SUB[st] or "not reached", TONE.get(st, ""))}<a class="fl-x" href="#fl-none" title="Close">&times;</a></div>'
+            f'<p>{e(DOING.get(n, ""))}</p>{runs}'
+            + (f'<h4>What can happen next</h4><ul class="fl-list">{nxt}</ul>' if nxt else "") + '</div>')
+    return f'<div class="fl-details" id="fl-none">{"".join(panes)}</div>'
 
 
 def _ago(ts: float) -> str:
@@ -314,16 +362,18 @@ def panel(ch: dict, s: dict) -> str:
             f'<p class="muted small">Positions {src}. Updates every few seconds while agents work.</p></div></div>')
 
 
-LEGEND = ('<div class="fl-legend"><span class="fl-key fl-key-run"></span>running <span class="fl-key fl-key-wait"></span>waiting for you '
-          '<span class="fl-key fl-key-done"></span>done <span class="fl-key fl-key-next"></span>next '
-          '<span class="fl-key fl-key-skip"></span>skipped <span class="fl-key fl-key-fail"></span>stopped '
-          '<a href="/rag"><span class="fl-key fl-key-rag">RAG</span></a>agent can search the design docs</div>')
+LEGEND = ('<div class="fl-legend"><span class="fl-pill fl-pill-run"><i></i>running</span>'
+          '<span class="fl-pill fl-pill-wait"><i></i>waiting for you</span><span class="fl-pill fl-pill-done"><i></i>done</span>'
+          '<span class="fl-pill fl-pill-next"><i></i>next</span><span class="fl-pill fl-pill-fail"><i></i>stopped</span>'
+          '<span class="fl-pill fl-pill-skip"><i></i>skipped</span>'
+          '<a class="fl-pill fl-pill-rag" href="/rag"><i>RAG</i>agent can search the design docs</a></div>')
 
 
 def flow_card(ch: dict, full_link: bool = True) -> str:
     s = state(ch)
     link = f' <a class="small" href="/change/{ch["id"]}/flow">Open full screen</a>' if full_link else ""
-    return (f'<div class="card"><h3>Live flow{link}</h3>{LEGEND}<div class="fl-wrap">{svg(ch, s)}</div>{panel(ch, s)}</div>')
+    return (f'<div class="card fl-card"><h3>Live flow{link}</h3>{LEGEND}<div class="fl-wrap">{svg(ch, s)}</div>'
+            f'{details(ch, s)}{panel(ch, s)}</div>')
 
 
 @app.get("/change/{cid}/flow", response_class=HTMLResponse)
@@ -335,3 +385,5 @@ def flow_page(cid: str):
             f'<a href="/change/{cid}">back to the change</a></p>')
     return _page(f'Flow: {ch["title"]}', head + flow_card(ch, False),
                  refresh=3 if ch["status"] in orchestrator.RUNNING else 0)
+
+_web.CSS += css()

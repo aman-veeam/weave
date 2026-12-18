@@ -62,6 +62,19 @@ def describe(kind: str, actor: str, d: dict) -> dict:
         return out("agent", f"Spec Analyst drafted the CIS: {d.get('requirements')} requirements, risk {d.get('risk')}, "
                             f"autonomy ceiling L{d.get('ceiling')}" + (f", {len(d['warnings'])} warning(s)" if d.get("warnings") else ""),
                    "warn" if d.get("warnings") else "")
+    if kind == "intent.qualified":
+        how = {"human": "the author chose it", "single-cell": "it is the only cell", "name-match": "its name matches the spec",
+               "profile": "best match to the cell profiles", "history+profile": "best match to the cell profiles and past changes"}
+        scores = d.get("scores") or {}
+        top = sorted(scores, key=lambda c: scores[c].get("total", 0), reverse=True)[:2]
+        ranked = ", ".join(f"{c} {scores[c].get('total', 0):.2f}" for c in top)
+        if not d.get("cell"):
+            return out("agent", "Spec Analyst could not tell which cell this spec belongs to: the best matches are too "
+                                f"close to call ({ranked}; gap {float(d.get('margin') or 0):.3f}). A human picks the cell", "warn")
+        risk = f" Early risk hint: {d['risk_hint']} ({'; '.join(d.get('risk_hint_why', []))})." if d.get("risk_hint") else ""
+        sure = f", {float(d['confidence']):.0%} sure" if d.get("confidence") is not None else ""
+        return out("agent", f"Spec Analyst routed this spec to the {d['cell']} cell ({how.get(d.get('method'), d.get('method'))}"
+                            f"{sure}).{risk}", "warn" if d.get("risk_hint") == "high" else "")
     if kind == "agent.spawn":
         return out("agent", f"Orchestrator started the {who(d.get('agent', ''))} on task {d.get('task')} "
                             f"(model {d.get('model', d.get('tier'))}, autonomy L{d.get('level')})")
