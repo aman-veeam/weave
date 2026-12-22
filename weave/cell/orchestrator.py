@@ -99,16 +99,27 @@ def latest(cid: str, kind: str, rnd: int | None = None):
 # ---- entry points ----------------------------------------------------------------------------------------------
 
 def submit(spec_name: str, data: bytes, cell_id: str = "", title: str = "") -> str:
-    md = intake.to_markdown(spec_name, data)
-    cid = time.strftime("%y%m%d") + "-" + uuid.uuid4().hex[:6]
-    now = time.time()
+    return submit_files([(spec_name, data)], cell_id, title)
+
+
+def submit_files(files: list[tuple[str, bytes]], cell_id: str = "", title: str = "") -> str:
+    """A change from one or more spec files, read together as one spec."""
+    md = intake.files_to_markdown(files)
     if cell_id and cell_id not in cells.all_cells():
         raise GateError("Unknown cell")
+    spec_name = ", ".join(n for n, _ in files)
+    digest = hashlib.sha256(files[0][1]) if len(files) == 1 else hashlib.sha256()
+    if len(files) > 1:  # name and length framed, so two different file sets never hash alike
+        for n, d in files:
+            digest.update(f"{len(n.encode())}:{n}:{len(d)}:".encode() + d)
+    spec_hash = digest.hexdigest()
+    cid = time.strftime("%y%m%d") + "-" + uuid.uuid4().hex[:6]
+    now = time.time()
     db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,budget) "
            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-           (cid, (title or spec_name)[:120], cell_id, "intake", now, now, human(), spec_name[:200],
-            hashlib.sha256(data).hexdigest(), md, 2.0))
-    audit.record(human(), "change.submitted", cid, spec=spec_name, spec_sha256=hashlib.sha256(data).hexdigest(), cell=cell_id)
+           (cid, (title or spec_name)[:120], cell_id, "intake", now, now, human(), spec_name[:200], spec_hash, md, 2.0))
+    audit.record(human(), "change.submitted", cid, spec=spec_name[:500], spec_sha256=spec_hash, cell=cell_id,
+                 files=len(files))
     start(cid)
     return cid
 
@@ -350,17 +361,29 @@ def approve_g1(cid: str, ceiling: int | None = None, comment: str = ""):
     start(cid)
 
 
+MAX_ANSWERS = 60
+
+
 @_serial
-def answer_g1(cid: str, answers: str):
-    """Author answers the open questions: Spec Analyst drafts a new CIS version."""
+def answer_g1(cid: str, answers: dict[str, str], note: str = ""):
+    """Author answers some of the open questions (question id -> answer), plus an optional note for the analyst:
+    the Spec Analyst drafts a new CIS version. Every round's answers are kept, so later drafts never ask them again."""
     ch = get(cid)
     if not ch or ch["status"] != "await_g1":
         raise GateError("This change is not waiting for G1")
-    if not answers.strip():
-        raise GateError("Write the answers first")
-    _gate(cid, "G1", "revise", answers, {})
-    allans = (ch["cis"].get("answers", "") + "\n\n" + answers.strip()).strip()[-8000:]
-    update(cid, cis={"answers": allans}, plan={})
+    asked = {q["id"]: q["text"] for q in ch["cis"].get("questions", []) if isinstance(q, dict)}
+    new = [{"id": qid, "question": asked[qid], "answer": a.strip()[:2000]}
+           for qid, a in answers.items() if qid in asked and a and a.strip()]
+    if note.strip():
+        new.append({"id": "", "question": "", "answer": note.strip()[:4000]})
+    if not new:
+        raise GateError("Answer at least one question, or write a note for the Spec Analyst")
+    old = ch["cis"].get("answers") or []
+    if isinstance(old, str):  # a change drafted before answers were kept per question
+        old = [{"id": "", "question": "", "answer": old}]
+    _gate(cid, "G1", "revise", "\n".join(f"{a['id'] or 'Note'}: {a['answer']}" for a in new)[:4000],
+          {"answered": [a["id"] for a in new if a["id"]]})
+    update(cid, cis={"answers": (old + new)[-MAX_ANSWERS:]}, plan={})
     set_status(cid, "intake", "Spec Analyst is drafting a new CIS version with the author's answers", human())
     start(cid)
 

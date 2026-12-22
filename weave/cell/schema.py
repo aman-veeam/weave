@@ -34,6 +34,29 @@ def _texts(v) -> list[dict]:
     return out
 
 
+QUESTION_KINDS = ("question", "decision")
+
+
+def questions(v) -> list[dict]:
+    """Open questions for the author, each with an id the answer form and the next draft refer to.
+    A bare string (older drafts, sloppy models) becomes a question with no options."""
+    out = []
+    for q in (v if isinstance(v, list) else [v] if isinstance(v, str) else [])[:MAX_ITEMS]:
+        if isinstance(q, str):
+            q = {"text": q}
+        if not isinstance(q, dict):
+            continue
+        text = _s(q.get("text") or q.get("question"), 600)
+        if not text:
+            continue
+        kind = _s(q.get("kind"), 20).lower()
+        options = list(dict.fromkeys(_strs(q.get("options"), 200)))[:6]
+        out.append({"id": f"Q{len(out) + 1}", "text": text, "why": _s(q.get("why"), 600),
+                    "kind": kind if kind in QUESTION_KINDS else ("decision" if options else "question"),
+                    "options": options, "source": _strs(q.get("source"), 20)})
+    return out
+
+
 def cis(raw: dict) -> dict:
     reqs, seen = [], set()
     for r in (raw.get("requirements") if isinstance(raw.get("requirements"), list) else [])[:MAX_ITEMS]:
@@ -60,8 +83,8 @@ def cis(raw: dict) -> dict:
             "platform": _s(raw.get("platform"), 80), "feature": _s(raw.get("feature"), 300),
             "change_type": ctype if ctype in CHANGE_TYPES else "feature", "requirements": reqs, "acceptance": acc,
             "constraints": _texts(raw.get("constraints")), "out_of_scope": _texts(raw.get("out_of_scope")),
-            "entities": _strs(raw.get("entities"), 200), "questions": _strs(raw.get("questions"), 600),
-            "warnings": _strs(raw.get("warnings"), 600)}
+            "entities": _strs(raw.get("entities"), 200), "questions": questions(raw.get("questions")),
+            "notes": _strs(raw.get("notes"), 600), "warnings": _strs(raw.get("warnings"), 600)}
 
 
 def plan(raw: dict) -> dict:

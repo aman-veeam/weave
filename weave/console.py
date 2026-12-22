@@ -7,14 +7,16 @@ from pathlib import Path
 from fastapi import File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile as StarletteUpload
 
 from . import config, db, narrate
-from .cell import cells, decisions, orchestrator, workspace
+from .cell import cells, decisions, intake, orchestrator, schema, workspace
 from .control import audit, policy
 from .knowledge import codegraph, parse
 from .web import _badge, _csrf, _error, _mac, _page, _post, _when, app, e
 from . import flow_pages, live_pages, rag_pages, replay  # noqa: E402
 
+SPEC_SLOTS = 5  # one file picker each: a browser replaces a picker's files when it is used again
 CID = re.compile(r"^\d{6}-[0-9a-f]{6}$")
 TID = re.compile(r"^[0-9a-f]{16}$")
 FLOW = [("intake", "Spec Analyst"), ("await_g1", "G1 sign CIS"), ("planning", "Planner"), ("await_g2", "G2 plan"),
@@ -110,8 +112,13 @@ def dashboard():
                    for cid, c in cells.all_cells().items())
     form = (f'<div class="card"><h3>New change from a spec</h3><form method="post" action="/change/new" enctype="multipart/form-data">'
             f'<input type="hidden" name="csrf" value="{_mac("csrf")}">'
-            f'<p><input type="file" name="file" accept=".md,.docx,.pdf,.txt"> <span class="muted">.md, .docx, .pdf or .txt, '
-            f'or paste the spec below</span></p><p><textarea name="text" placeholder="Paste a spec, or a Jira/Confluence export"></textarea></p>'
+            f'<p class="muted small">Spec files: .md, .docx, .pdf or .txt, up to {intake.MAX_SPEC_FILES} in all (the spec '
+            f'plus its gotchas, research notes...), read together as one spec. Use one slot per file, or Ctrl-click several '
+            f'files in one slot. Pasted text below is added to them.</p>'
+            + "".join(f'<p><label class="small">{"Main spec" if i == 0 else f"Extra file {i}"} '
+                      f'<input type="file" name="file" accept=".md,.docx,.pdf,.txt" multiple></label></p>'
+                      for i in range(SPEC_SLOTS))
+            + f'<p><textarea name="text" placeholder="Paste a spec, or a Jira/Confluence export"></textarea></p>'
             f'<p><label>Title <input type="text" name="title" maxlength="120" placeholder="optional"></label></p>'
             f'<p><label>Cell <select name="cell"><option value="">auto (intent qualifier; asks you if unsure)</option>{opts}</select></label> '
             f'<button class="primary">Submit to Spec Analyst</button></p></form></div>')
@@ -129,21 +136,26 @@ def dashboard():
 
 
 @app.post("/change/new")
-async def new_change(csrf: str = Form(...), text: str = Form(""), title: str = Form(""), cell: str = Form(""),
-                     file: UploadFile | None = File(None)):
-    _csrf(csrf)
-    data, name = b"", ""
-    if file is not None and file.filename:
-        data = await file.read(config.MAX_UPLOAD + 1)
-        name = file.filename
-    if len(data) > config.MAX_UPLOAD:
-        return _error("File is too large", 413)
-    if not data:
-        data, name = text.encode("utf-8"), (title.strip() or "pasted-spec") + ".txt"
-    if not data.strip():
+async def new_change(request: Request):
+    # Read by hand: a file slot left empty arrives as a plain string, which a list[UploadFile] parameter refuses (422).
+    form = await request.form()
+    _csrf(str(form.get("csrf") or ""))
+    text, title, cell = (str(form.get(k) or "") for k in ("text", "title", "cell"))
+    picked = [f for f in form.getlist("file") if isinstance(f, StarletteUpload) and f.filename]
+    uploads, total = [], 0
+    for f in picked[:intake.MAX_SPEC_FILES + 1]:
+        data = await f.read(config.MAX_UPLOAD + 1)
+        total += len(data)
+        if len(data) > config.MAX_UPLOAD or total > 3 * config.MAX_UPLOAD:
+            return _error(f"{f.filename} is too large" if len(data) > config.MAX_UPLOAD else "The files are too large together", 413)
+        if data.strip():
+            uploads.append((f.filename, data))
+    if text.strip():
+        uploads.append(((title.strip() or "pasted-spec") + ".txt", text.encode("utf-8")))
+    if not uploads:
         return _error("Upload a spec file or paste the spec text")
     try:
-        cid = await run_in_threadpool(orchestrator.submit, name, data, cell, title.strip())
+        cid = await run_in_threadpool(orchestrator.submit_files, uploads, cell, title.strip())
     except (parse.Rejected, orchestrator.GateError) as ex:
         return _error(str(ex))
     return RedirectResponse(f"/change/{cid}", 303)
@@ -194,8 +206,9 @@ def _cis_html(ch) -> str:
                       for d in c.get("designs", []))
     code = "".join(f'<li><code>{e(str(k.get("citation", "")))}</code><br><span class="muted">{e(str(k.get("text", ""))[:300])}</span></li>'
                    for k in c.get("knowledge", []) if isinstance(k, dict))
-    warn = "".join(f'<div class="banner bad">{e(w)}</div>' for w in c.get("warnings", []))
-    qs = "".join(f"<li>{e(q)}</li>" for q in c.get("questions", []))
+    warn = "".join(f'<div class="banner bad"><b>Red flag:</b> {e(w)}</div>' for w in c.get("warnings", []))
+    notes = "".join(f"<li>{e(n)}</li>" for n in c.get("notes", []))
+    qs = "".join(f'<li><b>{e(q["id"])}</b> {e(q["text"])} {_src(q, s)}</li>' for q in schema.questions(c.get("questions")))
     return (f'{warn}<table class="kv"><tr><td>Feature</td><td>{e(str(c.get("feature")))}</td></tr>'
             f'<tr><td>Workload / platform</td><td>{e(str(c.get("workload")))} / {e(str(c.get("platform")))}</td></tr>'
             f'<tr><td>Change type</td><td>{e(str(c.get("change_type")))}</td></tr>'
@@ -212,9 +225,46 @@ def _cis_html(ch) -> str:
             f'<h4>Grounding and blast radius</h4><ul>{ents or "<li class=muted>no entities resolved</li>"}</ul>'
             f'<p class="small">Files: {e(", ".join(imp.get("files", [])) or "-")}<br>Callers: {e(", ".join(imp.get("callers", [])) or "-")}'
             f'<br>Tests: {e(", ".join(imp.get("tests", [])) or "-")}</p>'
-            + (f"<h4>Open questions</h4><ul>{qs}</ul>" if qs else "")
+            + (f'<h4>Open questions</h4><ul>{qs}</ul><p class="small muted">Answer them in the G1 panel above.</p>' if qs else "")
+            + _answered_html(c.get("answers"))
+            + (f'<h4>Notes from the Spec Analyst <span class="muted small">(no answer needed)</span></h4><ul class="small">{notes}</ul>'
+               if notes else "")
             + (f"<h4>Related design docs</h4><ul>{designs}</ul>" if designs else "")
             + (f"<h4>Related code and docs (knowledge service)</h4><ul>{code}</ul>" if code else ""))
+
+
+def _answered_html(answers) -> str:
+    if not answers:
+        return ""
+    if isinstance(answers, str):  # changes drafted before answers were kept per question
+        return f'<h4>Your answers so far</h4><pre class="code">{e(answers)}</pre>'
+    rows = "".join(f'<tr><td class="small">{e(a.get("question") or "Note to the Spec Analyst")}</td><td><b>{e(a["answer"])}</b></td></tr>'
+                   for a in answers if isinstance(a, dict) and a.get("answer"))
+    return f"<h4>Your answers so far</h4><table><tr><th>Question</th><th>Answer</th></tr>{rows}</table>" if rows else ""
+
+
+def _questions_form(ch) -> str:
+    """One block per open question: the options as radio buttons, plus a box for a free answer or details.
+    Unanswered questions may be left empty; only the answered ones go to the Spec Analyst."""
+    s = ch["cis"].get("sentences", {})
+    blocks = []
+    for q in schema.questions(ch["cis"].get("questions")):
+        qid = q["id"]
+        opts = "".join(f'<label class="opt"><input type="radio" name="opt_{qid}" value="{e(o)}"> {e(o)}</label><br>'
+                       for o in q["options"])
+        blocks.append(
+            f'<fieldset><legend>{e(qid)} · {"Decision" if q["kind"] == "decision" else "Question"}</legend>'
+            f'<p><b>{e(q["text"])}</b> {_src(q, s)}</p>'
+            + (f'<p class="small muted">Why it matters: {e(q["why"])}</p>' if q["why"] else "")
+            + opts
+            + f'<p><label class="small">{"Details or another answer (optional)" if opts else "Your answer"}<br>'
+            f'<input type="text" name="ans_{qid}" maxlength="2000" style="width:100%"></label></p></fieldset>')
+    return (f'<form method="post" action="/change/{e(ch["id"])}/g1/answer"><input type="hidden" name="csrf" value="{_mac("csrf")}">'
+            + "".join(blocks)
+            + '<p><label class="small">Anything else the Spec Analyst should know (optional)<br>'
+            '<textarea name="note" placeholder="Corrections, extra context, a decision the questions missed"></textarea></label></p>'
+            f'<button class="{"primary" if blocks else ""}">Send answers and redraft the CIS</button> '
+            '<span class="small muted">Leave a question empty to skip it.</span></form>')
 
 
 def _plan_html(ch) -> str:
@@ -423,13 +473,17 @@ def change_page(cid: str):
     if st == "await_g1":
         fast = bool(ch["plan"].get("tasks"))
         lv = "".join(f'<option value="{i}"{" selected" if i == ch["ceiling"] else ""}>L{i}</option>' for i in range(ch["ceiling"] + 1))
+        n_open = len(schema.questions(ch["cis"].get("questions")))
+        sign = ((f'<div class="banner warn">{n_open} question(s) are still open. If you sign now, agents work without '
+                 f'those answers.</div>' if n_open else "")
+                + _post(f"/change/{cid}/g1/approve", "Sign CIS" + (" and approve plan" if fast else ""), "" if n_open else "primary",
+                        f'<label>Autonomy ceiling (lower only) <select name="ceiling">{lv}</select></label> {comment}'))
         gate = (f'<div class="card you"><h3>{"G1 + G2 (fast lane)" if fast else "G1"}: sign the Change Intent Spec</h3>'
-                f'<p>Signing freezes the CIS. Agents cannot widen scope without a new version.</p>'
-                + _post(f"/change/{cid}/g1/approve", "Sign CIS" + (" and approve plan" if fast else ""), "primary",
-                        f'<label>Autonomy ceiling (lower only) <select name="ceiling">{lv}</select></label> {comment}')
-                + '<h4>Or answer the open questions and redraft</h4>'
-                + _post(f"/change/{cid}/g1/answer", "Redraft CIS", "", '<textarea name="answers" required placeholder="Answers to the questions"></textarea>')
-                + "</div>")
+                + (f'<h4>1. Answer the open questions ({n_open})</h4>' if n_open else
+                   '<h4>No open questions</h4><p class="small muted">You can still correct the CIS with a note below.</p>')
+                + _questions_form(ch)
+                + f'<h4>{"2. " if n_open else ""}Sign</h4><p>Signing freezes the CIS. Agents cannot widen scope without a new version.</p>'
+                + sign + "</div>")
     elif st == "await_g2":
         gate = (f'<div class="card you"><h3>G2: approve the plan</h3>'
                 + _post(f"/change/{cid}/g2/approve", "Approve plan", "primary", comment)
@@ -530,8 +584,17 @@ def g1_approve(cid: str, csrf: str = Form(...), ceiling: int = Form(...), commen
 
 
 @app.post("/change/{cid}/g1/answer")
-def g1_answer(cid: str, csrf: str = Form(...), answers: str = Form(...)):
-    return _act(cid, csrf, orchestrator.answer_g1, cid, answers)
+async def g1_answer(cid: str, request: Request):
+    form = await request.form()
+    ch = _change(cid)
+    answers = {}
+    for q in schema.questions(ch["cis"].get("questions")):
+        picked, text = str(form.get(f"opt_{q['id']}") or "").strip(), str(form.get(f"ans_{q['id']}") or "").strip()
+        if picked and picked not in q["options"]:  # only the offered choices; anything else goes in the text box
+            picked = ""
+        answers[q["id"]] = f"{picked}: {text}" if picked and text else picked or text
+    return await run_in_threadpool(_act, cid, str(form.get("csrf") or ""), orchestrator.answer_g1, cid, answers,
+                                   str(form.get("note") or ""))
 
 
 @app.post("/change/{cid}/g2/approve")
