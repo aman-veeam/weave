@@ -56,6 +56,13 @@ MODEL_TIMEOUT_S = 600
 AGENT_RUNTIME = os.environ.get("WEAVE_AGENT_RUNTIME") or ("classic" if BACKEND == "demo" else "deep")
 MAX_REVIEW_ROUNDS = 3       # review loop: after this many rounds the change escalates to a human
 AGENT_MAX_STEPS = 30        # model turns per agent task
+MAX_PARALLEL_TASKS = 3      # Development tasks of one plan wave that run at the same time
+# Context an agent keeps before its history is summarized (Deep Agents runtime, at 85% of this). Every step re-sends
+# the history, so without it a planner reading code re-sent ~200k tokens a step (~$0.9) and spent a change's budget.
+AGENT_CONTEXT_TOKENS = 80000
+MAX_CHANGE_BUDGET = float(os.environ.get("WEAVE_MAX_CHANGE_BUDGET", "100"))  # highest budget a human can set (USD)
+AGENT_WRAP_UP_BUDGET = 0.4  # when less than this share of the change's budget is left, the agent is told to finish
+AGENT_WRAP_UP_STEPS = 5     # ...and also when this few steps are left
 PR_STALE_DAYS = 7           # an open GitHub PR with no activity this long gets a note and an audit event
 CHECK_TIMEOUT_S = 300
 TOOL_OUTPUT_CHARS = 12000   # tool results are cut to this before going back to the model

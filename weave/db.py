@@ -67,7 +67,9 @@ MIGRATIONS = ["ALTER TABLE traces ADD COLUMN run_id TEXT NOT NULL DEFAULT ''",
               "ALTER TABLE changes ADD COLUMN pr_last_review_at TEXT NOT NULL DEFAULT ''",
               "ALTER TABLE changes ADD COLUMN pr_decision TEXT NOT NULL DEFAULT ''",
               "ALTER TABLE changes ADD COLUMN pr_reviewer TEXT NOT NULL DEFAULT ''",
-              "ALTER TABLE changes ADD COLUMN pr_flags TEXT NOT NULL DEFAULT ''"]
+              "ALTER TABLE changes ADD COLUMN pr_flags TEXT NOT NULL DEFAULT ''",
+              # a human turned budget control off for this change: no spending limit (orchestrator.set_budget_control)
+              "ALTER TABLE changes ADD COLUMN budget_off INTEGER NOT NULL DEFAULT 0"]
 
 _ready = False
 

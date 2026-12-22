@@ -55,8 +55,8 @@ def low_confidence(obj: dict) -> bool:
 def escalate(change_id: str, agent: str, frm: str, to: str, reason: str, run_id: str = "") -> bool:
     """Record the move to the next tier and return True, unless the change cannot afford it. With a run id, the
     run's later calls start at the new tier."""
-    ch = db.one("SELECT spent, budget FROM changes WHERE id=?", (change_id,))
-    if ch and ch["budget"] and ch["budget"] - ch["spent"] < _cfg()["min_budget_to_escalate_usd"]:
+    ch = db.one("SELECT spent, budget, budget_off FROM changes WHERE id=?", (change_id,))
+    if ch and ch["budget"] and not ch["budget_off"] and ch["budget"] - ch["spent"] < _cfg()["min_budget_to_escalate_usd"]:
         return False
     audit.record("router", "router.escalate", change_id, agent=agent, **{"from": frm}, to=to, reason=reason,
                  **({"run": run_id} if run_id else {}))

@@ -16,12 +16,14 @@ Errors leave the graph: the runner in orchestrator.py marks the change escalated
 import json
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from .. import config
 from ..cell import agents, cells, decisions, intake, orchestrator as o, schema, workspace
 from ..control import audit, gateway, policy
 from . import checkpoints
@@ -141,24 +143,65 @@ def _round(ch: dict):
     return cells.get(ch["cell"]), Path(ch["worktree"]), ch["plan"].get("tasks", []), base_task, feedback, done
 
 
+def waves(tasks: list[dict]) -> tuple[list[list[dict]], bool]:
+    """The plan's Development tasks as waves: a wave holds the tasks whose dependencies all finished in earlier
+    waves, and runs them at the same time; the waves run one after another. Two tasks that write the same file never
+    share a wave (one writer per file). A dependency on a task that is not a Development task (the Test agent runs
+    alongside anyway) is ignored. Returns (waves, cyclic): with a dependency cycle the rest runs in plan order."""
+    ids = {t["id"] for t in tasks}
+    left, finished, out, cyclic = list(tasks), set(), [], False
+    while left:
+        ready = [t for t in left if all(d in finished for d in t.get("depends_on", []) if d in ids and d != t["id"])]
+        if not ready:
+            ready, cyclic = left[:1], True
+        wave, files = [], set()
+        for t in ready:
+            fs = set(t.get("files", []))
+            if wave and fs & files:
+                continue
+            wave.append(t)
+            files |= fs
+        out.append(wave)
+        finished |= {t["id"] for t in wave}
+        left = [t for t in left if t["id"] not in finished]
+    return out, cyclic
+
+
 def _develop(ch: dict):
     cell, wt, tasks, base_task, feedback, done = _round(ch)
     dev_tasks = [t for t in tasks if t["agent"] == "development"] or [{"id": "T-dev", "title": "Implement the CIS"}]
     if ch["round"]:  # later rounds: one instance answers all feedback at once
         dev_tasks = [{"id": f"R{ch['round']}-dev", "title": "Address the feedback above",
                       "files": sorted({f for t in dev_tasks for f in t.get("files", [])})}]
-    for t in dev_tasks:
-        if t["id"] in done:  # already handed off before a restart: do not pay for it twice
+    plan, cyclic = waves(dev_tasks)
+    if cyclic:
+        audit.record("orchestrator", "plan.cycle", ch["id"], round=ch["round"],
+                     note="the tasks' dependencies form a cycle; the rest ran in plan order")
+    for n, wave in enumerate(plan, 1):
+        todo = [t for t in wave if t["id"] not in done]  # handed off before a restart: do not pay for it twice
+        if not todo:
             continue
-        prompt = agents.DEV.format(header=agents.header(cell, ch))
-        task = base_task + f"\n\nYOUR TASK {t['id']}: {t.get('title')}\nFiles: {t.get('files', [])}\n" \
-                           f"Requirements: {t.get('requirements', [])}"
-        rep = agents.run_agent(agents.Run(ch, cell, "development", t["id"], wt, t.get("files", [])), prompt, task,
-                               agents.DEV_SCHEMA, required=("summary",),
-                               context_query=o._query(ch, t.get("title", ""), *t.get("files", [])))
-        rep = schema.report(rep, list_keys=("files", "decisions", "assumptions", "known_gaps", "responses"),
-                            dict_keys=("requirements", "confidence"))
-        o.log(ch["id"], "development", "handoff", {**rep, "round": ch["round"], "task": t["id"]})
+        audit.record("orchestrator", "build.wave", ch["id"], round=ch["round"], wave=n, of=len(plan),
+                     tasks=[t["id"] for t in todo])
+        if len(todo) == 1:
+            _develop_task(ch, cell, wt, base_task, todo[0])
+            continue
+        with ThreadPoolExecutor(max_workers=min(config.MAX_PARALLEL_TASKS, len(todo)), thread_name_prefix=f"weave-{ch['id']}-dev") as ex:
+            for f in [ex.submit(_develop_task, ch, cell, wt, base_task, t) for t in todo]:
+                f.result()  # the first failure stops the round, after the wave's other tasks finish
+
+
+def _develop_task(ch: dict, cell: dict, wt: Path, base_task: str, t: dict):
+    """One Development task: its own agent run and handoff. Runs in a worker thread when its wave has others."""
+    prompt = agents.DEV.format(header=agents.header(cell, ch))
+    task = base_task + f"\n\nYOUR TASK {t['id']}: {t.get('title')}\nFiles: {t.get('files', [])}\n" \
+                       f"Requirements: {t.get('requirements', [])}"
+    rep = agents.run_agent(agents.Run(ch, cell, "development", t["id"], wt, t.get("files", [])), prompt, task,
+                           agents.DEV_SCHEMA, required=("summary",),
+                           context_query=o._query(ch, t.get("title", ""), *t.get("files", [])))
+    rep = schema.report(rep, list_keys=("files", "decisions", "assumptions", "known_gaps", "responses"),
+                        dict_keys=("requirements", "confidence"))
+    o.log(ch["id"], "development", "handoff", {**rep, "round": ch["round"], "task": t["id"]})
 
 
 def _test(ch: dict):

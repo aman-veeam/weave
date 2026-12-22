@@ -231,6 +231,26 @@ def _checked(ch, cell, plan: dict) -> dict:
     return plan
 
 
+def _dependency_cycle(tasks: list[dict]) -> list[str]:
+    """One dependency cycle among the plan's tasks, as task ids (first id repeated at the end), or [] if none."""
+    deps = {t["id"]: [d for d in t.get("depends_on", []) if d != t["id"]] for t in tasks}
+    state: dict[str, int] = {}  # 1 = on the current path, 2 = done
+
+    def visit(n, path):
+        state[n] = 1
+        for d in deps.get(n, []):
+            if state.get(d) == 1:
+                return path[path.index(d):] + [d] if d in path else [n, d]
+            if d in deps and not state.get(d) and (found := visit(d, path + [d])):
+                return found
+        state[n] = 2
+        return []
+    for t in deps:
+        if not state.get(t) and (found := visit(t, [t])):
+            return found
+    return []
+
+
 @_serial
 def edit_plan(cid: str, raw: dict):
     """The engineer edits the plan at G2 instead of describing the change in words. The edit gets the same shape
@@ -257,6 +277,8 @@ def edit_plan(cid: str, raw: dict):
                             f"{', '.join(sorted(known))})")
         if missing := [d for d in t["depends_on"] if d not in ids or d == t["id"]]:
             raise GateError(f"Task {t['id']}: depends on {', '.join(missing)}, which is not another task in the plan")
+    if cycle := _dependency_cycle(new["tasks"]):
+        raise GateError(f"Tasks {' -> '.join(cycle)} depend on each other in a circle; no order can run them")
     old = ch["plan"]
     plan = {**old, **_checked(ch, cells.get(ch["cell"]), new), "edited_by": human()}
     update(cid, plan=plan)
@@ -627,10 +649,46 @@ def retry(cid: str):
         log(cid, human(), "human_feedback", {"round": rnd, "comment": f"Retried after: {ch['note']}"})
         rnd += 1
         plan = dict(plan, round_limit=rnd + config.MAX_REVIEW_ROUNDS)
-    update(cid, round=rnd, plan=plan, killed=0, paused=0,
-           budget=max(ch["budget"], ch["spent"] + policy.risk_profile(ch["risk"] or "low")["budget_usd"]))
+    # A budget with room left was set by a human (set_budget): keep it. Used up: grant the risk class's budget again.
+    budget = ch["budget"] if ch["budget"] > ch["spent"] else ch["spent"] + policy.risk_profile(ch["risk"] or "low")["budget_usd"]
+    update(cid, round=rnd, plan=plan, killed=0, paused=0, budget=budget)
     set_status(cid, status, "Retried by a human", human())
     start(cid)
+
+
+@_serial
+def set_budget(cid: str, amount: float, comment: str = ""):
+    """A human sets the change's total model budget (USD, spend so far included). Raising it lets a change that ran
+    out continue on Retry; lowering it caps what is left. It never takes effect below what is already spent."""
+    ch = get(cid)
+    if not ch or ch["status"] in ("merged", "rejected"):
+        raise GateError("This change is closed; its budget can no longer change")
+    try:
+        amount = round(float(amount), 2)
+    except (TypeError, ValueError):
+        raise GateError("The budget must be a number of dollars") from None
+    if not amount == amount or amount > config.MAX_CHANGE_BUDGET:  # NaN, or over the hard cap
+        raise GateError(f"The budget can be at most ${config.MAX_CHANGE_BUDGET:.0f}")
+    if amount <= ch["spent"]:
+        raise GateError(f"The budget must be more than what is already spent (${ch['spent']:.2f})")
+    audit.record(human(), "change.budget_set", cid, before=round(ch["budget"], 2), after=amount, spent=round(ch["spent"], 2),
+                 comment=comment.strip()[:500])
+    update(cid, budget=amount)
+
+
+@_serial
+def set_budget_control(cid: str, on: bool, comment: str = ""):
+    """A human turns the spending limit of one change off (no budget check, no budget wrap-up, the router may always
+    move to a bigger model) or back on. Spend is still counted and shown; the kill switch and step limits still apply.
+    Turned back on with nothing left, the change stops at its next model call until the budget is raised."""
+    ch = get(cid)
+    if not ch or ch["status"] in ("merged", "rejected"):
+        raise GateError("This change is closed; its budget control can no longer change")
+    if bool(ch["budget_off"]) == (not on):
+        return
+    audit.record(human(), "change.budget_control", cid, on=on, budget=round(ch["budget"], 2), spent=round(ch["spent"], 2),
+                 comment=comment.strip()[:500])
+    update(cid, budget_off=0 if on else 1)
 
 
 def _rag():

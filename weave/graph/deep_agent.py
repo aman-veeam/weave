@@ -119,6 +119,8 @@ class GatewayChatModel(BaseChatModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     run: Any = Field(exclude=True)  # agents.Run; read at call time, because a resumed task takes the saved run id
     tier: str = "default"
+    # Deep Agents summarizes the history at 85% of max_input_tokens; with no profile it waits until 170k tokens.
+    profile: Any = Field(default_factory=lambda: {"max_input_tokens": config.AGENT_CONTEXT_TOKENS}, exclude=True)
 
     @property
     def _llm_type(self) -> str:
@@ -339,9 +341,10 @@ class StepBudget(AgentMiddleware):
     """Every model call of the task, sub-agent calls included, counts against AGENT_MAX_STEPS. The main agent
     also gets the Broadcast agent's context refreshes before each call, as in the classic loop."""
 
-    def __init__(self, run: agents.Run, main: bool):
+    def __init__(self, run: agents.Run, main: bool, report_tool: str = ""):
         super().__init__()
-        self.run, self.main = run, main
+        self.run, self.main, self.report_tool, self.warned = run, main, report_tool, False
+        self.start_spent: float | None = None  # change spend when this agent's first step ran
 
     @property
     def name(self) -> str:
@@ -352,11 +355,36 @@ class StepBudget(AgentMiddleware):
         if steps >= config.AGENT_MAX_STEPS:
             raise gateway.GatewayError(f"{self.run.agent} did not finish within {config.AGENT_MAX_STEPS} steps")
         notices = broadcast.drain(self.run.id) if self.main else []
-        if not notices:
-            return None
-        return {"messages": [HumanMessage(content="CONTEXT REFRESH from the Broadcast agent:\n" + agents.wrap(
-            "the Broadcast agent (decisions and code-graph changes made by other agents)",
-            "\n".join(f"- {n}" for n in notices)))]}
+        out = []
+        if notices:
+            out.append(HumanMessage(content="CONTEXT REFRESH from the Broadcast agent:\n" + agents.wrap(
+                "the Broadcast agent (decisions and code-graph changes made by other agents)",
+                "\n".join(f"- {n}" for n in notices))))
+        wrap = self.wrap_up(steps) if self.main and not self.warned else ""
+        if wrap:
+            self.warned = True
+            audit.record(self.run.agent, "agent.wrap_up", self.run.change["id"], task=self.run.task_id, run=self.run.id,
+                         reason=wrap)
+            out.append(HumanMessage(content=f"WRAP UP NOW: {wrap}. Stop exploring. Call {self.report_tool or 'your report tool'} "
+                                            "in your next reply with what you know; list anything you could not check "
+                                            "as an assumption or risk instead of reading more code."))
+        return {"messages": out} if out else None
+
+    def wrap_up(self, steps: int) -> str:
+        """Why the agent must finish now, or "" while it has room. The change's budget is shared by every agent, so
+        an agent that keeps exploring leaves nothing for the rest and ends the change with no result at all.
+        Measured against what was left when this agent started, so a late agent is not told to stop at step one."""
+        ch = db.one("SELECT spent, budget, budget_off FROM changes WHERE id=?", (self.run.change["id"],)) or {}
+        spent, budget = ch.get("spent") or 0.0, ch.get("budget") or 0.0
+        if self.start_spent is None:
+            self.start_spent = spent
+        room = budget - self.start_spent
+        left_steps = config.AGENT_MAX_STEPS - steps
+        if room > 0 and not ch.get("budget_off") and budget - spent < config.AGENT_WRAP_UP_BUDGET * room:
+            return f"${max(budget - spent, 0):.2f} of the change's ${budget:.2f} budget is left"
+        if left_steps <= config.AGENT_WRAP_UP_STEPS:
+            return f"{left_steps} of your {config.AGENT_MAX_STEPS} steps are left"
+        return ""
 
     def after_model(self, state, runtime):
         last = state["messages"][-1] if state.get("messages") else None
@@ -415,7 +443,7 @@ def build(run: agents.Run, role_prompt: str, report_schema: str, report_model: t
         tools=weave_tools(run, allowed),
         system_prompt=system_prompt(role_prompt, run.agent, level, report_model, report_schema, bool(sub_allowed)),
         middleware=[ToolGate(run, allowed, {"task", "write_todos"} if sub_allowed else {"write_todos"}),
-                    StepBudget(run, main=True)],
+                    StepBudget(run, main=True, report_tool=report_model.__name__)],
         subagents=subagents,
         backend=backend_for(run),
         response_format=ToolStrategy(report_model),
@@ -446,13 +474,15 @@ def run(run: agents.Run, role_prompt: str, task: str, report_schema: str, requir
     prev = snap.values.get("run_id") if snap.next else None
     row = db.one("SELECT status, steps FROM runs WHERE id=?", (prev,)) if prev else None
     with _live_lock:
-        resume = bool(row and row["status"] == "running" and prev not in _live)  # the process died mid-task
+        # the process died mid-task, or the change ran out of budget and a human raised it and retried
+        resume = bool(row and row["status"] in ("running", "budget") and prev not in _live)
         if resume:
             run.id = prev
         _live.add(run.id)
     if resume:
+        db.run("UPDATE runs SET status='running', ended=NULL WHERE id=?", (run.id,))
         audit.record("orchestrator", "agent.resume", ch["id"], agent=run.agent, task=run.task_id, run=run.id,
-                     step=row["steps"] or 0, runtime="deep")
+                     step=row["steps"] or 0, runtime="deep", after=row["status"])
     elif snap.values:
         saver.delete_thread(tid)  # a stale thread nobody is resuming: start clean
     status = "failed"
@@ -473,9 +503,13 @@ def run(run: agents.Run, role_prompt: str, task: str, report_schema: str, requir
     except gateway.Killed:
         status = "killed"
         raise
+    except gateway.BudgetExceeded:
+        status = "budget"  # keep the thread: a retry with more budget continues here, not from the first step
+        raise
     finally:
         db.run("UPDATE runs SET status=?, ended=? WHERE id=?", (status, time.time(), run.id))
         agents.release_leases(ch["id"], run.task_id)
         with _live_lock:
             _live.discard(run.id)
-        saver.delete_thread(tid)  # finished or failed: the run row and ledger keep the record
+        if status != "budget":
+            saver.delete_thread(tid)  # finished or failed: the run row and ledger keep the record

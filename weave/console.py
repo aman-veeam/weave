@@ -16,6 +16,11 @@ from .knowledge import codegraph, parse
 from .web import _badge, _csrf, _error, _mac, _page, _post, _when, app, e
 from . import flow_pages, live_pages, rag_pages, replay  # noqa: E402
 
+# What "cost" means: with claude-cli it is what the Claude CLI reports, priced at API list prices. It is an estimate
+# of the model use, not an invoice: a claude.ai login is billed by its plan.
+COST_NOTE = ("Costs are estimates at API list prices, as the Claude CLI reports them, not an invoice: your "
+             "claude.ai plan's own limits and billing apply." if config.BACKEND == "claude-cli" else
+             "Costs are computed from the API's token usage at list prices.")
 SPEC_SLOTS = 5  # one file picker each: a browser replaces a picker's files when it is used again
 CID = re.compile(r"^\d{6}-[0-9a-f]{6}$")
 TID = re.compile(r"^[0-9a-f]{16}$")
@@ -80,7 +85,7 @@ def dashboard():
                     f'<td>{status_badge(ch["status"])}{flags}</td>'
                     f'<td>{_badge(ch["risk"] or "-", "bad" if ch["risk"] in ("high", "critical") else "")}<br><span class="muted">autonomy L{ch["ceiling"]}</span></td>'
                     f'<td>{ch["round"] + 1 if ch["worktree"] else "-"}</td>'
-                    f'<td>{_money(ch["spent"])}<br><span class="muted">of {_money(ch["budget"])}</span></td></tr>')
+                    f'<td>{_money(ch["spent"])}<br><span class="muted">{"no limit" if ch["budget_off"] else "of " + _money(ch["budget"])}</span></td></tr>')
     you = "".join(
         f'<tr><td><a href="/change/{ch["id"]}"><b>{e(ch["title"])}</b></a><br><span class="muted">{ch["id"]} · waiting since '
         f'{_when(ch["updated"])}</span></td><td><b>{e(YOU_NEED[ch["status"]][0])}</b><br><span class="small muted">'
@@ -468,6 +473,30 @@ def change_page(cid: str):
         ctl.append(_post(f"/change/{cid}/retry", "Retry from last safe step"))
     if st not in ("merged", "rejected", "pr_open"):
         ctl.append(_post(f"/change/{cid}/reject", "Reject change", "danger"))
+    budget_form = ""
+    if st not in ("merged", "rejected") and ch["budget_off"]:
+        budget_form = (f'<div class="banner warn"><b>Budget control is OFF</b> for this change: no spending limit. '
+                       f'{_money(ch["spent"])} spent so far. <span class="small">{COST_NOTE}</span> '
+                       + _post(f"/change/{cid}/budget-control/on", "Turn budget control back on", "",
+                               '<input type="text" name="comment" maxlength="500" placeholder="Why (optional)"> ')
+                       + "</div>")
+    elif st not in ("merged", "rejected"):
+        used_up = ch["spent"] >= ch["budget"]
+        suggest = ch["spent"] + policy.risk_profile(ch["risk"] or "low")["budget_usd"] if used_up else ch["budget"]
+        risk = ch["risk"] or "low"
+        budget_form = (f'<p class="small">Budget: {_money(ch["spent"])} spent of {_money(ch["budget"])}. '
+                       f'<span class="muted">Starts at the {e(risk)} risk class budget '
+                       f'({_money(policy.risk_profile(risk)["budget_usd"])}, policy.toml [risk.{e(risk)}]). {COST_NOTE}</span> '
+                       + _post(f"/change/{cid}/budget", "Set budget", "primary" if used_up else "",
+                               f'$<input type="number" name="amount" step="0.5" min="{ch["spent"] + 0.01:.2f}" '
+                               f'max="{config.MAX_CHANGE_BUDGET:.0f}" value="{suggest:.2f}" required style="width:90px"> '
+                               '<input type="text" name="comment" maxlength="500" placeholder="Why (optional)"> ')
+                       + " " + _post(f"/change/{cid}/budget-control/off", "Stop budget control", "danger",
+                                     '<input type="hidden" name="comment" value="">')
+                       + ("<br><b>The budget is used up:</b> set a higher one or stop budget control, then Retry from "
+                          "last safe step." if used_up and st in ("escalated", "failed", "killed") else "")
+                       + '<br><span class="muted">Stop budget control removes the spending limit for this change only. '
+                       'Spend is still counted; the kill switch, pause and step limits still apply.</span></p>')
     gate = ""
     comment = '<textarea name="comment" placeholder="Comment (optional)"></textarea>'
     if st == "await_g1":
@@ -531,9 +560,9 @@ def change_page(cid: str):
                      f'<td>{t["tokens_in"]}/{t["tokens_out"]}</td><td>{_money(t["cost"])}</td><td class="muted small">{_when(t["ts"])}</td></tr>'
                      for t in trace_rows)
     head = (f'<h2>{e(ch["title"])}</h2><p class="muted">{cid} · cell {e(ch["cell"] or "routing")} · sponsor {e(ch["sponsor"])} · '
-            f'{_money(ch["spent"])} of {_money(ch["budget"])} · {ch["tokens"]} tokens · '
+            f'{_money(ch["spent"])} {"spent, no budget limit" if ch["budget_off"] else "of " + _money(ch["budget"])} · {ch["tokens"]} tokens · '
             f'{"agents working" if active else "idle"} · <a href="/change/{cid}/flow">live flow</a> · <a href="/audit?change={cid}">audit trail</a></p>')
-    body = (head + _steps(ch) + banner + _pr_card(ch) + f'<p>{" ".join(ctl)}</p>' + gate + flow_pages.flow_card(ch) + rag_pages.change_card(ch)
+    body = (head + _steps(ch) + banner + _pr_card(ch) + f'<p>{" ".join(ctl)}</p>' + budget_form + gate + flow_pages.flow_card(ch) + rag_pages.change_card(ch)
             + f'<div class="card"><details {"open" if st == "await_g1" else ""}><summary><b>Change Intent Spec</b></summary>{_cis_html(ch)}</details></div>'
             + f'<div class="card"><details {"open" if st in ("await_g2", "await_g1") else ""}><summary><b>Plan (task DAG)</b></summary>{_plan_html(ch)}</details></div>'
             + (f'<div class="card"><details><summary><b>Evidence</b></summary>{_evidence_html(ch)}</details></div>' if st not in ("await_g3", "escalated") and ch["worktree"] else "")
@@ -651,6 +680,18 @@ def change_kill(cid: str, csrf: str = Form(...)):
 @app.post("/change/{cid}/retry")
 def change_retry(cid: str, csrf: str = Form(...)):
     return _act(cid, csrf, orchestrator.retry, cid)
+
+
+@app.post("/change/{cid}/budget")
+def change_budget(cid: str, csrf: str = Form(...), amount: str = Form(...), comment: str = Form("")):
+    return _act(cid, csrf, orchestrator.set_budget, cid, amount, comment)
+
+
+@app.post("/change/{cid}/budget-control/{state}")
+def change_budget_control(cid: str, state: str, csrf: str = Form(...), comment: str = Form("")):
+    if state not in ("on", "off"):
+        raise HTTPException(404, "Unknown state")
+    return _act(cid, csrf, orchestrator.set_budget_control, cid, state == "on", comment)
 
 
 @app.post("/admin/kill-all/{state}")

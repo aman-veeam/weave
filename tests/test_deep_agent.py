@@ -185,6 +185,42 @@ def test_the_step_budget_stops_an_agent_that_never_finishes(cell, deep, monkeypa
     assert db.one("SELECT status FROM runs WHERE id=?", (run.id,))["status"] == "failed"
 
 
+def _explore_until_told_to_wrap_up(call):
+    told = "WRAP UP NOW" in json.dumps(call["messages"])
+    return [use(report_tool(call), summary="done with what I know")] if told else [use("ls", path="/")]
+
+
+def test_an_agent_low_on_steps_is_told_to_wrap_up_and_reports(cell, deep, monkeypatch):
+    monkeypatch.setattr(config, "AGENT_MAX_STEPS", 8)
+    monkeypatch.setattr(config, "AGENT_WRAP_UP_STEPS", 5)
+    cid = _change(cell, "building")
+    m = deep(_explore_until_told_to_wrap_up)
+    run = agents.Run(orchestrator.get(cid), cell, "test", "R0-test", Path(cell["repo"]))
+    rep = agents.run_agent(run, agents.TEST.format(header="h"), "t", agents.TEST_SCHEMA, required=("summary",))
+    assert rep["summary"] == "done with what I know" and len(m.calls) == 4  # 3 steps used, 5 left of 8: warned, reports on call 4
+    assert [w["reason"] for w in _audit(cid, "agent.wrap_up")] == ["5 of your 8 steps are left"]
+
+
+def test_an_agent_eating_the_change_budget_is_told_to_wrap_up(cell, deep, monkeypatch):
+    cid = _change(cell, "building")
+    db.run("UPDATE changes SET budget=spent+0.01 WHERE id=?", (cid,))  # room for ~10 scripted calls
+    m = deep(_explore_until_told_to_wrap_up)
+    run = agents.Run(orchestrator.get(cid), cell, "test", "R0-test", Path(cell["repo"]))
+    rep = agents.run_agent(run, agents.TEST.format(header="h"), "t", agents.TEST_SCHEMA, required=("summary",))
+    assert rep["summary"] == "done with what I know" and len(m.calls) < 10
+    reasons = [w["reason"] for w in _audit(cid, "agent.wrap_up")]
+    assert len(reasons) == 1 and "budget is left" in reasons[0]
+    ch = orchestrator.get(cid)
+    assert ch["spent"] < ch["budget"]  # finished inside the budget instead of escalating
+
+
+def test_history_is_summarized_long_before_170k_tokens():
+    from deepagents.middleware.summarization import compute_summarization_defaults
+    model = deep_agent.GatewayChatModel(run=None)
+    assert model.profile["max_input_tokens"] == config.AGENT_CONTEXT_TOKENS
+    assert compute_summarization_defaults(model)["trigger"] == ("fraction", 0.85)  # i.e. at 85% of AGENT_CONTEXT_TOKENS
+
+
 def test_budget_and_backend_guards(cell, deep, monkeypatch):
     cid = _change(cell, "building")
     db.run("UPDATE changes SET spent=budget WHERE id=?", (cid,))
@@ -198,6 +234,35 @@ def test_budget_and_backend_guards(cell, deep, monkeypatch):
     with pytest.raises(gateway.GatewayError, match="has none"):
         agents.run_agent(agents.Run(orchestrator.get(cid), cell, "test", "R1-test", Path(cell["repo"])),
                          agents.TEST.format(header="h"), "t", agents.TEST_SCHEMA, required=("summary",))
+
+
+def test_a_task_stopped_by_the_budget_continues_where_it_stopped(cell, deep):
+    """Out of budget mid-task, then a human raises the budget and retries: the agent keeps everything it read."""
+    cid = _change(cell, "building")
+    state = {"done": False}
+
+    def script(call):
+        if state["done"]:
+            return [use(report_tool(call), summary="finished after the raise")]
+        if len(results(call)) and len([m for m in call["messages"] if m["role"] == "assistant"]) >= 2:
+            db.run("UPDATE changes SET spent=budget WHERE id=?", (cid,))  # this call uses up the budget
+        return [use("ls", path="/")]
+    m = deep(script)
+    first = agents.Run(orchestrator.get(cid), cell, "test", "R0-test", Path(cell["repo"]))
+    with pytest.raises(gateway.BudgetExceeded):
+        agents.run_agent(first, agents.TEST.format(header="h"), "t", agents.TEST_SCHEMA, required=("summary",))
+    assert db.one("SELECT status FROM runs WHERE id=?", (first.id,))["status"] == "budget"
+    before = len(m.calls)
+
+    db.run("UPDATE changes SET budget=spent+5 WHERE id=?", (cid,))
+    state["done"] = True
+    again = agents.Run(orchestrator.get(cid), cell, "test", "R0-test", Path(cell["repo"]))
+    rep = agents.run_agent(again, agents.TEST.format(header="h"), "t", agents.TEST_SCHEMA, required=("summary",))
+    assert rep["summary"] == "finished after the raise" and again.id == first.id
+    assert len(m.calls) == before + 1
+    assert len([x for x in m.calls[-1]["messages"] if x["role"] == "assistant"]) >= 3  # the earlier steps are still there
+    assert [r["after"] for r in _audit(cid, "agent.resume")] == ["budget"]
+    assert db.one("SELECT status FROM runs WHERE id=?", (first.id,))["status"] == "finished"
 
 
 def test_a_crashed_deep_task_resumes_from_its_last_step(cell, deep):
