@@ -1,0 +1,120 @@
+# Veeam-Cloud work cells: github-workload, rapid-workloads, dcc-frontend, dcc-backend. Use with WEAVE_CELLS=cells.veeam.toml
+# (scripts/run-weave.ps1 uses it by default). Cell ids match the repo names in rag_sources.toml, and rag_sources.toml
+# points at the same clones (repos/<id>), so each repo is cloned once: the cell owns its base branch for RAG.
+# G3 opens a pull request on GitHub for these cells: a human still reviews and merges it there.
+#
+# Sandbox: Go and Node monorepos need far more than the small-repo defaults (1g memory, 256m /tmp, 300 s), so every
+# cell sets sandbox_memory / sandbox_tmp / sandbox_cpus / sandbox_pids / check_timeout_s (Go cells: sandbox_tmp_exec).
+# Sandbox images are built by scripts/run-weave.ps1 -Setup from a fresh clone of base_branch:
+#   sandbox_dockerfile   which Dockerfile (default sandbox/Dockerfile.requirements)
+#   sandbox_context      folder of the clone used as the build context (Node: "ui")
+#   go_modules           Go cells: module folders whose dependencies are downloaded into the image (no network later)
+
+[cells.github-workload]
+workload = "GitHub"
+platform = "Go connector"
+description = "GitHub and GitHub Enterprise backup connector: discovery, scope enumeration, rate limits, backup and restore of repos, issues, PRs and org settings"
+url = "git@github.com:Veeam-Cloud/github-workload.git"
+repo = "@data/repos/github-workload"
+base_branch = "main"
+max_level = 3
+public_api = ["schemas/**", "cmd/**"]
+security_sensitive = ["**/auth/**", "**/crypto/**", "**/creds/**", "**/*token*", "**/githubapp/**"]
+checks = [["go", "build", "./..."], ["go", "vet", "./..."]]
+test_command = ["go", "test", "-count=1", "-timeout", "300s", "./..."]
+sandbox = "docker"
+sandbox_image = "weave-sandbox:github-workload"
+sandbox_dockerfile = "sandbox/Dockerfile.go"
+sandbox_tmp_exec = true                          # go test runs the test binaries it builds in /tmp
+go_modules = ["."]
+sandbox_memory = "8g"
+sandbox_tmp = "6g"
+sandbox_cpus = "4"
+sandbox_pids = 2048
+check_timeout_s = 1800
+
+[cells.github-workload.scope]
+development = ["cmd/**", "connector/**", "internal/**", "schemas/**"]
+test = ["**/*_test.go", "tests/**", "e2e/**"]
+
+[cells.rapid-workloads]
+workload = "Rapid workloads"
+platform = "Go platform and SDK"
+description = "Rapid-workloads platform: connector SDK, workers (tracker, discovery, backup), storage layer, schemas and the per-workload connectors"
+url = "git@github.com:Veeam-Cloud/rapid-workloads.git"
+repo = "@data/repos/rapid-workloads"
+base_branch = "main"
+max_level = 3
+public_api = ["sdk/**", "schemas/**"]
+security_sensitive = ["creds/**", "**/auth/**", "**/crypto/**", "**/*token*"]
+checks = [["go", "build", "./..."], ["go", "vet", "./..."]]
+test_command = ["go", "test", "-count=1", "-timeout", "300s", "./..."]
+sandbox = "docker"
+sandbox_image = "weave-sandbox:rapid-workloads"
+sandbox_dockerfile = "sandbox/Dockerfile.go"
+sandbox_tmp_exec = true                          # go test runs the test binaries it builds in /tmp
+go_modules = [".", "sdk"]
+sandbox_memory = "8g"
+sandbox_tmp = "6g"
+sandbox_cpus = "8"
+sandbox_pids = 2048
+check_timeout_s = 3600   # full go test ./... took >30 min on 4 CPUs
+
+[cells.rapid-workloads.scope]
+development = ["cmd/**", "connectors/**", "internal/**", "sdk/**", "workers/**", "schemas/**", "storage-layer/**"]
+test = ["**/*_test.go"]
+
+[cells.dcc-frontend]
+workload = "DCC console"
+platform = "Vue web UI"
+description = "Data Command Center web console (Vue 2): workload explorer, protected-data trees, connector screens, scope rules, i18n"
+url = "git@github.com:Veeam-Cloud/dcc-frontend.git"
+repo = "@data/repos/dcc-frontend"
+base_branch = "dev"
+max_level = 3
+public_api = ["ui/src/router/**"]
+security_sensitive = ["ui/src/**/auth/**", "ui/src/**/*token*"]
+# Run with the clone's root as /work; packages come from /node_modules in the image (sandbox/Dockerfile.node).
+checks = [["sh", "-c", "cd ui && node /node_modules/eslint/bin/eslint.js --no-eslintrc -c .eslintrc.js --ext .js,.vue --quiet src"]]
+test_command = ["sh", "-c", "cd ui && node /node_modules/jest/bin/jest.js --ci --cacheDirectory=/tmp/jest"]
+sandbox = "docker"
+sandbox_image = "weave-sandbox:dcc-frontend"
+sandbox_dockerfile = "sandbox/Dockerfile.node"
+sandbox_context = "ui"
+sandbox_memory = "8g"
+sandbox_tmp = "2g"
+sandbox_cpus = "4"
+sandbox_pids = 2048
+check_timeout_s = 1800
+
+[cells.dcc-frontend.scope]
+development = ["ui/src/**"]
+test = ["ui/tests/**"]
+
+[cells.dcc-backend]
+workload = "DCC backend"
+platform = "Go services"
+description = "Data Command Center backend: config-api, connector registry and on-prem connectors, DB schema migrations, temporal workers"
+url = "git@github.com:Veeam-Cloud/dcc-backend.git"
+repo = "@data/repos/dcc-backend"
+base_branch = "dev"
+max_level = 3
+public_api = ["priv/config-api/controllers/**", "priv/db-schema/migrations/**"]
+security_sensitive = ["**/auth/**", "**/crypto/**", "**/rbac-resources/**", "**/*token*", "priv/access-management/**"]
+# 69 Go modules and no go.work: checks cover the modules the GitHub work lives in (add more to go_modules and here).
+checks = [["sh", "-c", "cd priv/config-api && go build ./... && cd ../connectors && go build ./..."]]
+test_command = ["sh", "-c", "cd priv/config-api && go test -count=1 -timeout 300s ./... && cd ../connectors && go test -count=1 -timeout 300s ./..."]
+sandbox = "docker"
+sandbox_image = "weave-sandbox:dcc-backend"
+sandbox_dockerfile = "sandbox/Dockerfile.go"
+sandbox_tmp_exec = true                          # go test runs the test binaries it builds in /tmp
+go_modules = ["priv/config-api", "priv/connectors"]
+sandbox_memory = "12g"
+sandbox_tmp = "8g"
+sandbox_cpus = "6"
+sandbox_pids = 4096
+check_timeout_s = 3000
+
+[cells.dcc-backend.scope]
+development = ["priv/config-api/**", "priv/connectors/**", "priv/db-schema/**", "core/connectors/**", "core/onprem/**"]
+test = ["**/*_test.go"]

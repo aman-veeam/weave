@@ -361,7 +361,9 @@ and `/trace/<id>` for the exact system prompt, messages and completion.
 - **Model output** is normalised at the boundary (`weave/cell/schema.py`). Agent-authored text passed to other
   agents is wrapped as untrusted data, and envelope tags and chat-turn markers cannot be forged.
 - **Gates** are serialised. A G3 merge conflict aborts cleanly. On a GitHub cell, WEAVE pushes only the
-  `weave/<id>` branch (never forced, never main) and opens a PR with `gh` after the secret scan and reviewers pass; the
+  `weave/<id>` branch over the cell's git URL (SSH or HTTPS; never forced, never main) and opens a PR through the
+  GitHub API over HTTPS (token in `WEAVE_HOME\secrets\github_token` or `WEAVE_GITHUB_TOKEN`; no `gh` CLI) after the
+  secret scan and reviewers pass; the
   clones' push guard stays on. A watcher reads the PR (merged, closed, changes requested), polling less often as it
   gets older, and keeps its state in the database so a restart loses nothing. A restart does not re-run finished agent tasks.
   A retry keeps the reason it stopped.

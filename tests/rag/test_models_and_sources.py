@@ -102,15 +102,12 @@ def test_sigmoid_matches_the_formula_and_never_overflows(x):
 
 # ---- sources -------------------------------------------------------------------------------------------------
 
-def test_real_sources_file_lists_the_rw_repos():
+def test_real_sources_file_lists_the_veeam_repos_on_their_default_branch():
     s = load_sources(sources_file())
-    assert [r.name for r in s.repos] == ["auth-service", "payments-api", "web-storefront", "data-pipeline",
-                                         "infra-terraform", "mobile-app", "pd-compare-lab",
-                                         "weave-auth-service", "weave-data-pipeline"]
-    assert all(r.url.startswith("https://github.com/RW-AMER-PROD-TEST/") for r in s.repos[:7])
-    assert all(r.url.startswith("https://github.com/RW-WEAVE-PROD-TEST/") for r in s.repos[7:])
-    assert all(r.branches == ("*",) for r in s.repos)
-    assert s.checkout_dir == config.DATA / "repos" / "rw"
+    assert [(r.name, r.branches) for r in s.repos] == [("github-workload", ("main",)), ("rapid-workloads", ("main",)),
+                                                       ("dcc-frontend", ("dev",)), ("dcc-backend", ("dev",))]
+    assert all(r.url == f"git@github.com:Veeam-Cloud/{r.name}.git" for r in s.repos)
+    assert s.checkout_dir == config.DATA / "repos"  # the cells' clones: one clone per repo
 
 
 def test_branch_patterns():
@@ -119,7 +116,8 @@ def test_branch_patterns():
 
 
 @pytest.mark.parametrize("kw", [{"name": "bad name"}, {"name": "../x"}, {"url": "http://h/o/x.git"},
-                                {"url": "https://h/o/x"}, {"url": "git@github.com:o/x.git"}, {"branches": ()},
+                                {"url": "https://h/o/x"}, {"url": "git@github.com:o/x"}, {"url": "git@github.com:-oProxyCommand=x.git"},
+                                {"url": "ssh://git@github.com/o/x.git"}, {"url": "git@github.com:o/x.git --upload-pack=x"}, {"branches": ()},
                                 {"branches": ("",)}])
 def test_repo_source_validation(kw):
     args = {"name": "x", "url": "https://h.example/o/x.git", "branches": ("*",), **kw}
@@ -144,3 +142,28 @@ def test_duplicate_repo_names_are_refused(tmp_path):
                  '[[repos]]\nname = "a"\nurl = "https://h.example/o/b.git"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate"):
         load_sources(f)
+
+
+def test_source_git_fetches_only_its_branches(tmp_path):
+    src = RepoSource("a", "https://h.example/o/a.git", ("dev",))
+    g = src.git(tmp_path)
+    assert g.patterns == ("dev",) and not g.fetches_all
+    assert g.wants("dev") and not g.wants("feature/x")
+
+
+def test_ssh_urls_are_accepted():
+    assert RepoSource("x", "git@github.com:Veeam-Cloud/dcc-backend.git").url.startswith("git@")
+
+
+@pytest.mark.parametrize("url", ["git@-oProxyCommand=x:o/r.git", "https://-x/o/r.git", "git@github.com:.x/r.git"])
+def test_urls_that_could_read_as_options_are_refused(url):
+    with pytest.raises(ValueError):
+        RepoSource("x", url)
+
+
+@pytest.mark.parametrize("url,ok", [("git@github.com:Veeam-Cloud/dcc-backend.git", True),
+                                    ("https://github.com/o/r.git", True), ("git@-oProxyCommand=x:o/r.git", False),
+                                    ("git@github.com:-x/r.git", False), ("http://github.com/o/r.git", False)])
+def test_cell_clone_urls(url, ok):
+    from weave import demo
+    assert bool(demo.CLONE_URL.match(url)) is ok

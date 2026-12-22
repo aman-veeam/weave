@@ -1,0 +1,13 @@
+# Sandbox for a Node cell whose package lives in ui/ (dcc-frontend). Build it with the clone's ui/ folder as the context:
+#   docker build -t weave-sandbox:<cell id> -f sandbox/Dockerfile.node <clone dir>/ui
+# Packages are installed at build time into /node_modules: the worktree is mounted read-only at /work, and Node looks
+# for node_modules in every parent folder, so /work/ui finds them. src/non-npm-packages is kept at /src because the
+# install links node_modules entries to ../src/non-npm-packages/...  Same rules as sandbox/Dockerfile.
+FROM node:18.20.4-bookworm
+COPY . /build
+RUN cd /build && npm ci --no-audit --no-fund \
+    && mv /build/node_modules /node_modules && mkdir -p /src && mv /build/src/non-npm-packages /src/ \
+    && rm -rf /build /root/.npm && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin weave
+ENV NODE_OPTIONS=--max-old-space-size=6144 CI=true
+USER 10001
+WORKDIR /work

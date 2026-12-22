@@ -6,6 +6,7 @@ uncommitted file can never end up in the index. Every git call uses the same har
 import re
 import subprocess
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -33,11 +34,21 @@ class GitRepo:
     name: str
     path: Path
     url: str = ""
+    patterns: tuple[str, ...] = ("*",)  # remote branches to fetch; ("*",) = all, anything else = only matching ones
     _timeout_s: int = field(default=300, repr=False)
+    _transfer_timeout_s: int = field(default=3600, repr=False)  # clone/fetch of a big repo takes longer than a read
+
+    @property
+    def fetches_all(self) -> bool:
+        return tuple(self.patterns) == ("*",)
+
+    def wants(self, branch: str) -> bool:
+        return any(fnmatchcase(branch, p) for p in self.patterns)
 
     def run(self, *args: str, input_bytes: bytes | None = None, cwd: Path | None = None) -> bytes:
+        slow = args[0] in ("clone", "fetch")
         r = subprocess.run(["git", *GIT_FLAGS, *args], cwd=cwd or self.path, input=input_bytes, capture_output=True,
-                           timeout=self._timeout_s)
+                           timeout=self._transfer_timeout_s if slow else self._timeout_s)
         if r.returncode:
             raise GitError(f"git {' '.join(args[:2])} failed in {self.name}: "
                            f"{r.stderr.decode('utf-8', 'replace').strip()[-400:]}")
@@ -52,7 +63,13 @@ class GitRepo:
         if not self.url:
             raise GitError(f"{self.name}: no clone URL and no local repository at {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.run("clone", "--quiet", "--no-checkout", self.url, str(self.path), cwd=self.path.parent)
+        if self.fetches_all:
+            self.run("clone", "--quiet", "--no-checkout", self.url, str(self.path), cwd=self.path.parent)
+            return True
+        # A full clone would download every branch (thousands in a big repo): start empty, fetch only wanted ones.
+        self.run("init", "--quiet", str(self.path), cwd=self.path.parent)
+        self.run("remote", "add", "origin", self.url)
+        self.fetch()
         return True
 
     def has_commit(self, sha: str) -> bool:
@@ -63,8 +80,19 @@ class GitRepo:
         return r.returncode == 0
 
     def fetch(self):
-        """Update every origin/* branch and drop branches deleted on the remote."""
-        self.run("fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        """Update the wanted origin/* branches and drop wanted branches deleted on the remote."""
+        if self.fetches_all:
+            self.run("fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*")
+            return
+        out = self.run("ls-remote", "--heads", "origin")
+        remote = [ln.split("\t", 1)[1].removeprefix("refs/heads/") for ln in out.decode("utf-8").splitlines() if "\t" in ln]
+        wanted = sorted(b for b in remote if self.wants(b))
+        if wanted:  # refspecs on stdin: thousands of branches would overflow a Windows command line
+            self.run("fetch", "--quiet", "--stdin", "origin",
+                     input_bytes="".join(f"+refs/heads/{b}:refs/remotes/origin/{b}\n" for b in wanted).encode("utf-8"))
+        for gone in set(self.branches()) - set(wanted):
+            if self.wants(gone):
+                self.run("update-ref", "-d", f"refs/remotes/origin/{gone}")
 
     # ---- reading ----------------------------------------------------------------------------------------------
 

@@ -22,14 +22,14 @@ class WorkspaceError(Exception):
     pass
 
 
-def git(cwd, *args, check=True) -> str:
+def git(cwd, *args, check=True, timeout: int = 120) -> str:
     # quotepath=off: non-ASCII paths come back verbatim, not quoted (quoting defeated the deny filters).
     # fsmonitor=false: a repo config can never make WEAVE's own git calls run a command.
     if not Path(cwd).is_dir():  # otherwise Popen's bare FileNotFoundError surfaces as an "Internal error"
         hint = " Run `python -m weave demo-init` to create it." if Path(cwd).resolve().parent == config.REPOS.resolve() else ""
         raise WorkspaceError(f"repository folder not found: {cwd}.{hint}")
     r = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
-                        *args], cwd=cwd, capture_output=True, timeout=120)
+                        *args], cwd=cwd, capture_output=True, timeout=timeout)
     if check and r.returncode:
         raise WorkspaceError(f"git {' '.join(args[:2])} failed: {r.stderr.decode('utf-8', 'replace')[-400:]}")
     return r.stdout.decode("utf-8", "replace")
@@ -142,20 +142,48 @@ def _sandbox_env(extra: dict) -> dict:
     return env
 
 
-def run_command(wt: Path, cmd: list[str], extra: list[str] = (), env: dict | None = None) -> dict:
+def run_command(wt: Path, cmd: list[str], extra: list[str] = (), env: dict | None = None,
+                timeout_s: int = config.CHECK_TIMEOUT_S) -> dict:
     argv = [a.replace("{python}", sys.executable) for a in cmd] + list(extra)
     exe = shutil.which(argv[0]) if argv else None  # resolves .cmd/.exe wrappers (npm, go) on Windows
     if not exe:
         return {"cmd": " ".join(cmd + list(extra)), "code": -1, "output": f"command not found: {argv[0] if argv else ''}"}
     try:
         r = subprocess.run([exe, *argv[1:]], cwd=wt, env=_sandbox_env(env or {}), capture_output=True,
-                           timeout=config.CHECK_TIMEOUT_S)
+                           timeout=timeout_s)
         out, code = (r.stdout + r.stderr).decode("utf-8", "replace"), r.returncode
     except subprocess.TimeoutExpired:
-        out, code = f"timed out after {config.CHECK_TIMEOUT_S}s", -1
+        out, code = f"timed out after {timeout_s}s", -1
     except OSError as e:
         out, code = f"could not start: {e}", -1
     return {"cmd": " ".join(cmd + list(extra)), "code": code, "output": out[-6000:]}
+
+
+_SIZE = re.compile(r"^[1-9][0-9]{0,5}[mg]$")
+_CPUS = re.compile(r"^[1-9][0-9]?(\.[0-9])?$")
+
+
+def sandbox_limits(cell: dict) -> dict:
+    """Container limits. The defaults suit a small Python repo; a Go or Node monorepo needs more memory, a bigger /tmp
+    (build cache) and longer checks, set per cell: sandbox_memory, sandbox_tmp, sandbox_cpus, sandbox_pids,
+    check_timeout_s. sandbox_tmp_exec = true mounts /tmp with exec (Docker's tmpfs is noexec): `go test` builds each
+    test binary under /tmp and runs it. The code runs either way; this only lets a compiled test binary start."""
+    lim = {"memory": str(cell.get("sandbox_memory", "1g")), "tmp": str(cell.get("sandbox_tmp", "256m")),
+           "cpus": str(cell.get("sandbox_cpus", "2")), "pids": cell.get("sandbox_pids", 256),
+           "timeout_s": cell.get("check_timeout_s", config.CHECK_TIMEOUT_S), "tmp_exec": cell.get("sandbox_tmp_exec", False)}
+    cid = cell.get("id", "?")
+    if type(lim["tmp_exec"]) is not bool:
+        raise ValueError(f"cell {cid}: sandbox_tmp_exec must be true or false, not {lim['tmp_exec']!r}")
+    for key in ("memory", "tmp"):
+        if not _SIZE.match(lim[key]):
+            raise ValueError(f"cell {cid}: sandbox_{key} must look like 512m or 4g, not {lim[key]!r}")
+    if not _CPUS.match(lim["cpus"]):
+        raise ValueError(f"cell {cid}: sandbox_cpus must be a number like 2 or 1.5, not {lim['cpus']!r}")
+    for key, top in (("pids", 4096), ("timeout_s", 3600)):
+        if type(lim[key]) is not int or not 1 <= lim[key] <= top:
+            raise ValueError(f"cell {cid}: {'sandbox_pids' if key == 'pids' else 'check_timeout_s'} "
+                             f"must be a whole number from 1 to {top}, not {lim[key]!r}")
+    return lim
 
 
 def _run_docker(cell: dict, wt: Path, cmd: list[str], extra) -> dict:
@@ -163,22 +191,23 @@ def _run_docker(cell: dict, wt: Path, cmd: list[str], extra) -> dict:
     unprivileged user, CPU/memory/process limits. Only this change's worktree is visible; WEAVE's database, other
     repos and the user's home are not. Fails closed: no Docker means the check fails, never a local fallback."""
     name = f"weave-{uuid.uuid4().hex[:12]}"
+    lim = sandbox_limits(cell)
     argv = [a.replace("{python}", "python") for a in cmd] + list(extra)
     envs = [x for k, v in (cell.get("env") or {}).items() for x in ("-e", f"{k}={v}")]
     docker = ["docker", "run", "--rm", "--name", name, "--network", "none", "--read-only",
-              "--tmpfs", "/tmp:rw,size=256m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-              "--pids-limit", "256", "--memory", "1g", "--cpus", "2",
+              "--tmpfs", f"/tmp:rw,{'exec,' if lim['tmp_exec'] else ''}size={lim['tmp']}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+              "--pids-limit", str(lim["pids"]), "--memory", lim["memory"], "--cpus", lim["cpus"],
               "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/tmp", *envs,
               "--mount", f"type=bind,src={wt.resolve()},dst=/work,readonly", "-w", "/work",
               cell.get("sandbox_image", "weave-sandbox:py312"), *argv]
     label = "[docker] " + " ".join(cmd + list(extra))
     try:
-        r = subprocess.run(docker, capture_output=True, timeout=config.CHECK_TIMEOUT_S)
+        r = subprocess.run(docker, capture_output=True, timeout=lim["timeout_s"])
     except FileNotFoundError:
         return {"cmd": label, "code": -1, "output": "sandbox unavailable: docker is not installed (checks fail closed)"}
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "kill", name], capture_output=True, timeout=30)
-        return {"cmd": label, "code": -1, "output": f"timed out after {config.CHECK_TIMEOUT_S}s (container killed)"}
+        return {"cmd": label, "code": -1, "output": f"timed out after {lim['timeout_s']}s (container killed)"}
     out = (r.stdout + r.stderr).decode("utf-8", "replace")
     if r.returncode == 125:  # docker itself failed (daemon down, image missing)
         out = "sandbox unavailable (checks fail closed): " + out
@@ -310,7 +339,7 @@ def run_in_cell(cell: dict, wt: Path, cmd: list[str], extra=()) -> dict:
     try:
         mode = cell.get("sandbox", "docker")
         if mode == "local":
-            return run_command(snap, cmd, extra, cell.get("env"))
+            return run_command(snap, cmd, extra, cell.get("env"), sandbox_limits(cell)["timeout_s"])
         if mode == "k8s":
             return _run_k8s(cell, snap, cmd, extra)
         return _run_docker(cell, snap, cmd, extra)

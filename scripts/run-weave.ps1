@@ -31,7 +31,7 @@ param(
     [string]$K8sBackend = "demo",
     [switch]$Yes,       # -K8s: skip the "deploy to this cluster?" question
     [int]$Port = 8765,
-    [string]$Cells = "cells.rw-weave.toml"   # the live cells: RW-WEAVE-PROD-TEST auth-service and data-pipeline
+    [string]$Cells = "cells.veeam.toml"      # the live cells: Veeam-Cloud github-workload, rapid-workloads, dcc-frontend, dcc-backend
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -47,11 +47,22 @@ function Run($exe, [string[]]$argv) {
     if ($LASTEXITCODE -ne 0) { throw "'$exe $($argv -join ' ')' failed with exit code $LASTEXITCODE" }
 }
 function Weave([string[]]$argv) { Run "uv" (@("run", "--no-sync", "python", "-m", "weave") + $argv) }
+# Run a native command for its exit code / stdout only. Windows PowerShell 5.1 turns a native command's redirected
+# stderr into an error record, which "Stop" makes fatal; inside Quiet it is discarded. $LASTEXITCODE stays set.
+function Quiet([scriptblock]$cmd) {
+    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { & $cmd 2>$null } finally { $ErrorActionPreference = $prev }
+}
+# Delete a temporary folder. rd with the \\?\ prefix: Go module caches hold paths longer than 260 characters, which
+# Remove-Item in Windows PowerShell 5.1 cannot delete.
+function RemoveTree([string]$path) {
+    if (Test-Path -LiteralPath $path) { & cmd /c rd /s /q "\\?\$path" }
+}
 function Need($tool, $why) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is not installed or not on PATH ($why)" }
 }
 function DockerUp {
-    & docker info *> $null
+    $null = Quiet { docker info }
     if ($LASTEXITCODE -ne 0) { throw "Docker is not running: start Docker Desktop" }
 }
 
@@ -70,7 +81,7 @@ if ($K8s) {
     Step "Checking tools for the Kubernetes deployment"
     foreach ($t in "docker", "kubectl", "helm") { Need $t "needed to build and deploy the tenant" }
     DockerUp
-    $ctx = (& kubectl config current-context 2>$null)
+    $ctx = Quiet { kubectl config current-context }
     Write-Host "kubectl context: $ctx"
     Write-Host "This builds the weave image and installs the weave-tenant chart (namespace weave-u-$User, backend $K8sBackend)."
     if (-not $Yes) {
@@ -95,11 +106,12 @@ if (-not $env:ANTHROPIC_API_KEY -and -not (Get-Command claude -ErrorAction Silen
     throw "No model backend: install Claude Code (the 'claude' CLI) or set ANTHROPIC_API_KEY"
 }
 $backend = if ($env:WEAVE_BACKEND) { $env:WEAVE_BACKEND } elseif ($env:ANTHROPIC_API_KEY) { "anthropic" } else { "claude-cli" }
-if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
-    Write-Warning "gh (GitHub CLI) not found: G3 cannot open or track pull requests for GitHub cells"
-} else {
-    & gh auth status *> $null
-    if ($LASTEXITCODE -ne 0) { Write-Warning "gh is not logged in: run 'gh auth login' before a change reaches G3" }
+# Git reaches GitHub over SSH (cell urls are git@github.com:...); pull requests use the GitHub API over HTTPS with a
+# token. The GitHub CLI (gh) is not used.
+$null = Quiet { ssh -o BatchMode=yes -o ConnectTimeout=15 -T git@github.com }   # exits 1 when the key works
+if ($LASTEXITCODE -ne 1) { Write-Warning "SSH to github.com failed: add your SSH key to GitHub and authorize it for the org's SSO" }
+if (-not $env:WEAVE_GITHUB_TOKEN -and -not $env:GITHUB_TOKEN -and -not (Test-Path "$dataRoot\secrets\github_token")) {
+    Write-Warning "No GitHub token ($dataRoot\secrets\github_token or WEAVE_GITHUB_TOKEN): G3 cannot open or track pull requests"
 }
 if ($Setup) {
     $free = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
@@ -119,19 +131,49 @@ if ($Setup) {
     Step "Installing Python dependencies"
     Run "uv" @("sync")
     Step "Building the sandbox images that run agent-written code"
-    & docker image inspect weave-sandbox:py312 *> $null
+    $null = Quiet { docker image inspect weave-sandbox:py312 }
     if ($LASTEXITCODE -ne 0) { Run "docker" @("build", "-t", "weave-sandbox:py312", "sandbox/") } else { Write-Host "weave-sandbox:py312 already built" }
     # A cell whose tests need packages gets its own image with them installed (the sandbox has no network at run time).
-    $cellList = uv run --no-sync python -c "import json; from weave.cell import cells; print(json.dumps([{'id': k, 'url': c.get('url', ''), 'image': c.get('sandbox_image', ''), 'branch': c.get('base_branch', 'main')} for k, c in cells.all_cells().items()]))" | ConvertFrom-Json
+    $cellList = uv run --no-sync python -c "import json; from weave.cell import cells; print(json.dumps([{'id': k, 'url': c.get('url', ''), 'image': c.get('sandbox_image', ''), 'branch': c.get('base_branch', 'main'), 'dockerfile': c.get('sandbox_dockerfile', 'sandbox/Dockerfile.requirements'), 'context': c.get('sandbox_context', '.'), 'go': c.get('go_modules', [])} for k, c in cells.all_cells().items()]))" | ConvertFrom-Json
     foreach ($c in $cellList) {
         if ($c.image -eq "weave-sandbox:py312" -or -not $c.url) { continue }
-        & docker image inspect $c.image *> $null
+        $null = Quiet { docker image inspect $c.image }
         if ($LASTEXITCODE -eq 0) { Write-Host "$($c.image) already built"; continue }
         $tmp = "$dataRoot\tmp\sandbox-$($c.id)"   # not %TEMP%: its 8.3 short name trips Remove-Item
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
-        Run "git" @("clone", "-q", "--depth", "1", "--branch", $c.branch, "--", $c.url, $tmp)
-        Run "docker" @("build", "-q", "-t", $c.image, "-f", "sandbox/Dockerfile.requirements", $tmp)
-        Remove-Item -LiteralPath $tmp -Recurse -Force
+        RemoveTree $tmp
+        # autocrlf=false: files go into a Linux image exactly as committed (CRLF breaks shell scripts there)
+        Run "git" @("-c", "core.autocrlf=false", "clone", "-q", "--depth", "1", "--single-branch", "--branch", $c.branch, "--", $c.url, $tmp)
+        $context = Join-Path $tmp $c.context
+        if ($c.go.Count -gt 0) {
+            # Go: download the modules here, where your git login reaches the private Veeam-Cloud modules; only this
+            # staging module cache goes into the image. Your own module cache is read first (old Bitbucket forks).
+            Need "go" "to download a Go cell's modules for its sandbox image"
+            $context = "$tmp-ctx"
+            RemoveTree $context
+            New-Item -ItemType Directory -Force "$context\gomod" | Out-Null
+            $hostCache = ((& go env GOMODCACHE) -replace '\\', '/') + "/cache/download"
+            $saved = @{}
+            $gitVars = "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_TERMINAL_PROMPT"
+            foreach ($k in @("GOMODCACHE", "GOPROXY", "GOPRIVATE", "GONOSUMDB", "GOFLAGS", "GOTOOLCHAIN") + $gitVars) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+            try {
+                $env:GOMODCACHE = "$context\gomod"; $env:GOPROXY = "file:///$hostCache,https://proxy.golang.org,direct"
+                $env:GOPRIVATE = ""; $env:GONOSUMDB = "github.com/Veeam-Cloud,bitbucket.org/securitiai"
+                $env:GOFLAGS = "-mod=mod"; $env:GOTOOLCHAIN = "local"
+                # Private modules: go runs git over https://github.com/...; send it over SSH for this step only
+                # (environment config, not your .gitconfig), and never prompt.
+                $env:GIT_CONFIG_COUNT = "1"; $env:GIT_CONFIG_KEY_0 = "url.git@github.com:.insteadOf"
+                $env:GIT_CONFIG_VALUE_0 = "https://github.com/"; $env:GIT_TERMINAL_PROMPT = "0"
+                foreach ($m in $c.go) {
+                    Push-Location (Join-Path $tmp $m)
+                    try { Run "go" @("mod", "download") } finally { Pop-Location }
+                }
+            } finally {
+                foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+            }
+        }
+        Run "docker" @("build", "-q", "-t", $c.image, "-f", $c.dockerfile, $context)
+        RemoveTree $tmp
+        if ($c.go.Count -gt 0) { RemoveTree $context }
         Write-Host "$($c.image) built from $($c.url)"
     }
     Step "Creating the knowledge-database password (kept if it exists)"
@@ -144,7 +186,7 @@ Run "docker" @("compose", "up", "-d", "postgres")
 $deadline = (Get-Date).AddSeconds(90)
 do {
     Start-Sleep -Seconds 2
-    $health = (& docker inspect -f "{{.State.Health.Status}}" weave-knowledge-postgres-1 2>$null)
+    $health = Quiet { docker inspect -f "{{.State.Health.Status}}" weave-knowledge-postgres-1 }
 } until ($health -eq "healthy" -or (Get-Date) -gt $deadline)
 if ($health -ne "healthy") { throw "Postgres did not become healthy in 90 s (status: $health)" }
 

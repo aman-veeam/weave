@@ -1,51 +1,29 @@
 # Repositories the WEAVE knowledge service indexes (python -m weave rag-ingest).
 # checkout_dir: relative paths live under WEAVE_HOME (C:\weave-data), outside OneDrive.
-# branches: glob patterns over remote branch names; "*" = every branch.
-checkout_dir = "repos/rw"
+# branches: glob patterns over remote branch names; "*" = every branch. Anything narrower fetches ONLY the matching
+# branches (dcc-backend has ~14k branches, dcc-frontend ~3k).
+#
+# checkout_dir = "repos" is the folder the cells in cells.veeam.toml clone into, and the names match the cell ids, so
+# each repo is cloned once. A cell owns its base branch, so that branch is indexed from the cell's clone.
+# Private Veeam-Cloud repos are reached over SSH (your SSH key, authorized for Veeam-Cloud SSO); the gh CLI is not used.
+checkout_dir = "repos"
 
 [[repos]]
-name = "auth-service"
-url = "https://github.com/RW-AMER-PROD-TEST/auth-service.git"
-branches = ["*"]
+name = "github-workload"
+url = "git@github.com:Veeam-Cloud/github-workload.git"
+branches = ["main"]
 
 [[repos]]
-name = "payments-api"
-url = "https://github.com/RW-AMER-PROD-TEST/payments-api.git"
-branches = ["*"]
+name = "rapid-workloads"
+url = "git@github.com:Veeam-Cloud/rapid-workloads.git"
+branches = ["main"]
 
 [[repos]]
-name = "web-storefront"
-url = "https://github.com/RW-AMER-PROD-TEST/web-storefront.git"
-branches = ["*"]
+name = "dcc-frontend"
+url = "git@github.com:Veeam-Cloud/dcc-frontend.git"
+branches = ["dev"]
 
 [[repos]]
-name = "data-pipeline"
-url = "https://github.com/RW-AMER-PROD-TEST/data-pipeline.git"
-branches = ["*"]
-
-[[repos]]
-name = "infra-terraform"
-url = "https://github.com/RW-AMER-PROD-TEST/infra-terraform.git"
-branches = ["*"]
-
-[[repos]]
-name = "mobile-app"   # private repository: git uses your GitHub login (gh auth)
-url = "https://github.com/RW-AMER-PROD-TEST/mobile-app.git"
-branches = ["*"]
-
-[[repos]]
-name = "pd-compare-lab"
-url = "https://github.com/RW-AMER-PROD-TEST/pd-compare-lab.git"
-branches = ["*"]
-
-# RW-WEAVE-PROD-TEST: the same repos with real code, tests and docs (pushed 2026-12-11). Names are prefixed so they
-# do not clash with the RW-AMER-PROD-TEST clones above.
-[[repos]]
-name = "weave-auth-service"
-url = "https://github.com/RW-WEAVE-PROD-TEST/auth-service.git"
-branches = ["*"]
-
-[[repos]]
-name = "weave-data-pipeline"
-url = "https://github.com/RW-WEAVE-PROD-TEST/data-pipeline.git"
-branches = ["*"]
+name = "dcc-backend"
+url = "git@github.com:Veeam-Cloud/dcc-backend.git"
+branches = ["dev"]

@@ -1,0 +1,50 @@
+# The RW test repos the end-to-end RAG tests (test_rw_pipeline.py) index from their local clones in WEAVE_HOME\repos\rw.
+# Pinned here so the live rag_sources.toml can list your own repos.
+checkout_dir = "repos/rw"
+
+[[repos]]
+name = "auth-service"
+url = "https://github.com/RW-AMER-PROD-TEST/auth-service.git"
+branches = ["*"]
+
+[[repos]]
+name = "payments-api"
+url = "https://github.com/RW-AMER-PROD-TEST/payments-api.git"
+branches = ["*"]
+
+[[repos]]
+name = "web-storefront"
+url = "https://github.com/RW-AMER-PROD-TEST/web-storefront.git"
+branches = ["*"]
+
+[[repos]]
+name = "data-pipeline"
+url = "https://github.com/RW-AMER-PROD-TEST/data-pipeline.git"
+branches = ["*"]
+
+[[repos]]
+name = "infra-terraform"
+url = "https://github.com/RW-AMER-PROD-TEST/infra-terraform.git"
+branches = ["*"]
+
+[[repos]]
+name = "mobile-app"   # private repository: git uses your GitHub login (gh auth)
+url = "https://github.com/RW-AMER-PROD-TEST/mobile-app.git"
+branches = ["*"]
+
+[[repos]]
+name = "pd-compare-lab"
+url = "https://github.com/RW-AMER-PROD-TEST/pd-compare-lab.git"
+branches = ["*"]
+
+# RW-WEAVE-PROD-TEST: the same repos with real code, tests and docs (pushed 2026-12-11). Names are prefixed so they
+# do not clash with the RW-AMER-PROD-TEST clones above.
+[[repos]]
+name = "weave-auth-service"
+url = "https://github.com/RW-WEAVE-PROD-TEST/auth-service.git"
+branches = ["*"]
+
+[[repos]]
+name = "weave-data-pipeline"
+url = "https://github.com/RW-WEAVE-PROD-TEST/data-pipeline.git"
+branches = ["*"]

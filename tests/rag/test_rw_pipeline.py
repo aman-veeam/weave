@@ -16,18 +16,19 @@ from weave.rag.evaluation import evaluate, load_golden
 from weave.rag.reranker import QwenReranker
 from weave.rag.retriever import AccessContext, KnowledgeRetriever, RetrievalSettings
 from weave.rag.service import KnowledgeService
-from weave.rag.sources import Sources, load_sources, sources_file
+from weave.rag.sources import Sources, load_sources
 
 pytestmark = pytest.mark.models
 
 RW_DIR = Path(os.environ.get("WEAVE_RW_REPOS", r"C:\weave-data\repos\rw"))
 GOLDEN = Path(__file__).with_name("golden_rw.toml")
+RW_SOURCES = Path(__file__).with_name("rw_sources.toml")  # not the live rag_sources.toml
 CTX = AccessContext("test")
 
 
 @pytest.fixture(scope="module")
 def ingested(admin_db):
-    sources = Sources(RW_DIR, load_sources(sources_file()).repos)
+    sources = Sources(RW_DIR, load_sources(RW_SOURCES).repos)
     missing = [r.name for r in sources.repos if not (RW_DIR / r.name / ".git").exists()]
     if missing:
         pytest.fail(f"RW clones missing in {RW_DIR}: {missing}. Run `python -m weave rag-ingest` once.", pytrace=False)

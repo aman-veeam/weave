@@ -9,7 +9,7 @@ from .. import config
 from .gitsource import GitRepo
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
-URL = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+\.git$")
+URL = re.compile(r"^(?:https://[A-Za-z0-9][A-Za-z0-9.-]*/|git@[A-Za-z0-9][A-Za-z0-9.-]*:)[A-Za-z0-9_][A-Za-z0-9._/-]*\.git$")  # HTTPS or SSH
 
 
 def sources_file() -> Path:
@@ -26,7 +26,7 @@ class RepoSource:
         if not NAME.match(self.name):
             raise ValueError(f"repo name {self.name!r} must match {NAME.pattern}")
         if not URL.match(self.url):
-            raise ValueError(f"repo url {self.url!r} must be an https://... .git URL")
+            raise ValueError(f"repo url {self.url!r} must be an https://host/... .git or git@host:... .git URL")
         if not self.branches or not all(isinstance(b, str) and b for b in self.branches):
             raise ValueError("branches must be a non-empty list of patterns")
 
@@ -34,7 +34,7 @@ class RepoSource:
         return any(fnmatchcase(branch, pattern) for pattern in self.branches)
 
     def git(self, base_dir: Path) -> GitRepo:
-        return GitRepo(self.name, base_dir / self.name, self.url)
+        return GitRepo(self.name, base_dir / self.name, self.url, self.branches)
 
 
 @dataclass(frozen=True)

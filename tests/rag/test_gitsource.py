@@ -121,3 +121,82 @@ def test_commit_arguments_must_be_full_shas(clone, bad):
 def test_git_errors_name_the_repo(clone):
     with pytest.raises(GitError, match="in demo"):
         clone.list_files("b" * 40)  # well-formed but unknown commit
+
+
+# ---- narrowed fetch: only the wanted branches (a big repo has thousands) --------------------------------------------
+
+def _narrow(origin, tmp_path, patterns):
+    g = GitRepo("demo", tmp_path / "narrow", url=str(origin.path), patterns=patterns)
+    g.ensure_cloned()
+    return g
+
+
+def test_narrow_clone_fetches_only_wanted_branches(origin, tmp_path):
+    origin.branch("develop")
+    origin.branch("feature/x-1")
+    g = _narrow(origin, tmp_path, ("main",))
+    assert g.branches() == {"main": origin.head()}
+
+
+def test_narrow_clone_does_not_check_out_files(origin, tmp_path):
+    g = _narrow(origin, tmp_path, ("main",))
+    assert not (g.path / "app" / "main.py").exists()
+
+
+def test_narrow_clone_has_the_objects_to_read(origin, tmp_path):
+    g = _narrow(origin, tmp_path, ("main",))
+    assert g.list_files(origin.head()) == ["README.md", "app/main.py", "docs/a.md"]
+
+
+def test_narrow_fetch_supports_glob_patterns(origin, tmp_path):
+    origin.branch("release/1.0")
+    origin.branch("release/1.1")
+    origin.branch("feature/y")
+    g = _narrow(origin, tmp_path, ("main", "release/*"))
+    assert set(g.branches()) == {"main", "release/1.0", "release/1.1"}
+
+
+def test_narrow_fetch_picks_up_new_commits(origin, tmp_path):
+    g = _narrow(origin, tmp_path, ("main",))
+    new = origin.commit("more", {"app/new.py": "x = 1\n"})
+    g.fetch()
+    assert g.branches() == {"main": new}
+
+
+def test_narrow_fetch_drops_a_wanted_branch_deleted_on_the_remote(origin, tmp_path):
+    origin.branch("release/1.0")
+    g = _narrow(origin, tmp_path, ("main", "release/*"))
+    origin.git("branch", "-D", "release/1.0")
+    g.fetch()
+    assert set(g.branches()) == {"main"}
+
+
+def test_narrow_fetch_leaves_unwanted_refs_alone(origin, tmp_path):
+    g = _narrow(origin, tmp_path, ("main",))
+    g.run("update-ref", "refs/remotes/origin/other", origin.head())  # e.g. fetched earlier by a wider source
+    g.fetch()
+    assert set(g.branches()) == {"main", "other"}
+
+
+def test_narrow_fetch_with_no_matching_branch_fetches_nothing(origin, tmp_path):
+    g = _narrow(origin, tmp_path, ("nope",))
+    assert g.branches() == {}
+
+
+def test_narrow_fetch_into_an_existing_single_branch_clone(origin, tmp_path):
+    origin.branch("develop")
+    dst = tmp_path / "cell"
+    origin_url = str(origin.path)
+    GitRepo("x", tmp_path).run("clone", "-q", "--single-branch", "--branch", "main", origin_url, str(dst))
+    g = GitRepo("demo", dst, url=origin_url, patterns=("main",))
+    assert g.ensure_cloned() is False
+    new = origin.commit("more", {"app/new.py": "x = 1\n"})
+    g.fetch()
+    assert g.branches() == {"main": new}
+
+
+def test_star_pattern_keeps_fetching_every_branch(origin, clone):
+    assert clone.fetches_all
+    origin.branch("develop")
+    clone.fetch()
+    assert set(clone.branches()) == {"main", "develop"}

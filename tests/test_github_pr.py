@@ -37,33 +37,37 @@ test = ["tests/**"]
 
 
 class FakeGh:
-    """Just enough of `gh pr list / create / view` and `gh api .../comments`: records every call."""
+    """Just enough of the GitHub API (REST pulls list/create/comments, GraphQL PR view): records every call as
+    (method, path, body)."""
 
     def __init__(self):
         self.calls, self.prs, self.comments = [], {}, []
         self.view = {"state": "OPEN", "reviewDecision": "", "latestReviews": [], "reviews": [], "mergedBy": None,
                      "mergeCommit": None, "mergeable": "MERGEABLE", "headRefOid": "h" * 40, "updatedAt": "", "url": ""}
 
-    def __call__(self, *args):
-        self.calls.append(args)
-        a = list(args)
-        if a[:2] == ["pr", "list"]:
-            pr = self.prs.get(a[a.index("--head") + 1])
-            return json.dumps([pr] if pr else [])
-        if a[:2] == ["pr", "create"]:
+    def __call__(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        if method == "GET" and "/pulls?" in path:
+            head = path.split("head=")[1].split("&")[0].split(":", 1)[1]
+            pr = self.prs.get(head)
+            return [pr] if pr else []
+        if method == "POST" and path.endswith("/pulls"):
             n = 40 + len(self.prs)
-            pr = {"number": n, "url": f"https://github.com/{a[a.index('--repo') + 1]}/pull/{n}"}
-            pr["args"] = a
-            self.prs[a[a.index("--head") + 1]] = pr
-            return pr["url"] + "\n"
-        if a[:2] == ["pr", "view"]:
-            return json.dumps(self.view)
-        if a[0] == "api":
-            return json.dumps(self.comments)
-        raise AssertionError(f"unexpected gh call {a}")
+            slug = path.removeprefix("/repos/").removesuffix("/pulls")
+            pr = {"number": n, "html_url": f"https://github.com/{slug}/pull/{n}"}
+            self.prs[body["head"]] = pr
+            return pr
+        if method == "POST" and path == "/graphql":
+            pr = {**self.view, "latestReviews": {"nodes": self.view["latestReviews"]},
+                  "reviews": {"nodes": self.view["reviews"]}, "reviewDecision": self.view["reviewDecision"] or None}
+            return {"data": {"repository": {"pullRequest": pr}}}
+        if method == "GET" and path.endswith("/comments?per_page=100"):
+            return self.comments
+        raise AssertionError(f"unexpected GitHub API call {method} {path}")
 
     def creates(self):
-        return [c for c in self.calls if c[:2] == ("pr", "create")]
+        """The body of every create-PR call, with its path."""
+        return [{**b, "path": p} for m, p, b in self.calls if m == "POST" and p.endswith("/pulls")]
 
 
 class World:
@@ -86,7 +90,7 @@ class World:
         real_push, real_ff = github.push_branch, github.fast_forward_base
         monkeypatch.setattr(github, "push_branch", lambda repo, url, branch: real_push(repo, str(self.push_to), branch))
         monkeypatch.setattr(github, "fast_forward_base", lambda repo, url, base: real_ff(repo, str(self.bare), base))
-        monkeypatch.setattr(github, "_gh", self.gh)
+        monkeypatch.setattr(github, "_api", self.gh)
         self.reindexed = []
         monkeypatch.setattr(orchestrator, "_rag", lambda: type("R", (), {"sync_cell_async": lambda s, c: self.reindexed.append(c["id"])})())
 
@@ -150,9 +154,9 @@ def test_a_clean_round_on_a_github_cell_pushes_the_branch_and_opens_a_pr(world):
     assert "gh_note" not in workspace.git(world.repos["gh-restore"], "ls-tree", "-r", "--name-only", "main")  # not merged locally
 
     (create,) = world.gh.creates()
-    assert create[:4] == ("pr", "create", "--repo", SLUG)
-    assert create[create.index("--base") + 1] == "main" and create[create.index("--head") + 1] == f"weave/{cid}"
-    body = create[create.index("--body") + 1]
+    assert create["path"] == f"/repos/{SLUG}/pulls"
+    assert create["base"] == "main" and create["head"] == f"weave/{cid}"
+    body = create["body"]
     for part in (cid, "ab" * 32, "Opened by WEAVE after automated checks and reviews; approval happens in this PR review",
                  "R1: met", "src/restore/gh_note.py", "Check tests: pass", "Code Review: approve", "Security Audit: pass", "Rounds: 1"):
         assert part in body, part
@@ -186,30 +190,76 @@ def test_a_failed_push_escalates_and_approving_the_escalation_tries_again(world)
     orchestrator.approve_escalation(cid, "network was down")
     assert orchestrator.get(cid)["status"] == "pr_open"
     (create,) = world.gh.creates()
-    assert "Approved by" in create[create.index("--body") + 1] and "at ESCALATION" in create[create.index("--body") + 1]
+    assert "Approved by" in create["body"] and "at ESCALATION" in create["body"]
 
 
-def test_a_failed_gh_call_escalates(world, monkeypatch):
+def test_a_failed_github_call_escalates(world, monkeypatch):
     def broken(*args):
-        raise github.GitHubError("gh pr create failed: HTTP 403")
-    monkeypatch.setattr(github, "_gh", broken)
+        raise github.GitHubError("GitHub API POST /repos/o/r/pulls failed: HTTP 403")
+    monkeypatch.setattr(github, "_api", broken)
     cid = world.change()
     assert not world.open(cid)
     ch = orchestrator.get(cid)
     assert ch["status"] == "escalated" and "HTTP 403" in ch["note"] and not ch["pr_url"] and "change.pr_failed" in world.kinds(cid)
 
 
-def test_a_missing_gh_is_a_clear_error(monkeypatch):
-    monkeypatch.setattr(github.shutil, "which", lambda name: None)
-    with pytest.raises(github.GitHubError, match="GitHub CLI"):
+def test_a_missing_token_is_a_clear_error(monkeypatch, tmp_path):
+    monkeypatch.delenv("WEAVE_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(github, "token_file", lambda: tmp_path / "none")
+    with pytest.raises(github.GitHubError, match="No GitHub token"):
         github.pr_state(SLUG, 1)
 
 
-@pytest.mark.parametrize("url", ["http://github.com/o/r.git", "git@github.com:o/r.git", "https://gitlab.com/o/r.git",
+def test_the_token_comes_from_the_env_then_the_file(monkeypatch, tmp_path):
+    f = tmp_path / "github_token"
+    f.write_text(" from-file\n", encoding="utf-8")
+    monkeypatch.setattr(github, "token_file", lambda: f)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("WEAVE_GITHUB_TOKEN", "from-env")
+    assert github._token() == "from-env"
+    monkeypatch.delenv("WEAVE_GITHUB_TOKEN")
+    assert github._token() == "from-file"
+
+
+def test_an_api_error_names_the_call_but_never_the_token(monkeypatch):
+    import io
+    import urllib.error
+
+    def refuse(req, timeout):
+        assert req.get_header("Authorization") == "Bearer s3cret" and req.full_url.startswith("https://api.github.com/")
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"message": "SAML enforced"}'))
+    monkeypatch.setenv("WEAVE_GITHUB_TOKEN", "s3cret")
+    monkeypatch.setattr(github.urllib.request, "urlopen", refuse)
+    with pytest.raises(github.GitHubError) as e:
+        github.pr_comments(SLUG, 7)
+    assert "HTTP 403 SAML enforced" in str(e.value) and "s3cret" not in str(e.value)
+
+
+def test_pr_state_returns_review_lists_and_an_empty_decision(monkeypatch):
+    rv = {"author": {"login": "ana"}, "state": "APPROVED", "submittedAt": "2026-12-11T10:00:00Z", "body": ""}
+    answer = {"data": {"repository": {"pullRequest": {"state": "OPEN", "reviewDecision": None,
+                                                      "latestReviews": {"nodes": [rv]}, "reviews": {"nodes": [rv]}}}}}
+    seen = []
+    monkeypatch.setattr(github, "_api", lambda m, p, b=None: seen.append((m, p, b)) or answer)
+    pr = github.pr_state(SLUG, 40)
+    assert pr["latestReviews"] == [rv] and pr["reviews"] == [rv] and pr["reviewDecision"] == ""
+    assert seen[0][:2] == ("POST", "/graphql") and seen[0][2]["variables"] == {"owner": SLUG.split("/")[0],
+                                                                                "name": SLUG.split("/")[1], "number": 40}
+
+
+def test_pr_state_reports_graphql_errors(monkeypatch):
+    monkeypatch.setattr(github, "_api", lambda m, p, b=None: {"errors": [{"message": "Could not resolve"}]})
+    with pytest.raises(github.GitHubError, match="Could not resolve"):
+        github.pr_state(SLUG, 40)
+
+
+@pytest.mark.parametrize("url", ["http://github.com/o/r.git", "git@gitlab.com:o/r.git", "https://gitlab.com/o/r.git",
+                                 "git@github.com.evil.com:o/r.git", "git@github.com:o/r.git --force", "ssh://evil/o/r.git",
                                  "https://github.com.evil.com/o/r.git", "https://user:pw@github.com/o/r.git",
                                  "https://github.com/o/r/extra", "https://github.com/o", "https://github.com/o/..",
                                  "https://github.com/o/r.git?x=1", "https://github.com/o/r.git\n--force", "", "file:///tmp/r"])
-def test_only_https_github_urls_are_accepted(url):
+def test_only_github_https_and_ssh_urls_are_accepted(url):
     with pytest.raises(github.GitHubError):
         github.repo_slug(url)
 
@@ -217,6 +267,7 @@ def test_only_https_github_urls_are_accepted(url):
 def test_github_urls_are_parsed_to_owner_and_repo():
     assert github.repo_slug(URL) == SLUG
     assert github.repo_slug("https://github.com/RW-AMER-PROD-TEST/auth-service") == "RW-AMER-PROD-TEST/auth-service"
+    assert github.repo_slug("git@github.com:Veeam-Cloud/dcc-backend.git") == "Veeam-Cloud/dcc-backend"
 
 
 def test_only_change_branches_can_be_pushed(world):
@@ -269,9 +320,11 @@ def test_the_watcher_turns_a_github_merge_into_merged(world, local):
     world.open(cid)
     orchestrator.poll_pr(cid)
     assert orchestrator.get(cid)["status"] == "pr_open"  # still open: nothing changes
-    view = world.gh.calls[-1]
-    assert view[:3] == ("pr", "view", "40") and view[view.index("--json") + 1] == (
-        "state,reviewDecision,latestReviews,reviews,mergedBy,mergeCommit,mergeable,headRefOid,updatedAt,url")
+    method, path, body = world.gh.calls[-1]
+    assert (method, path, body["variables"]["number"]) == ("POST", "/graphql", 40)
+    for field in ("state", "reviewDecision", "latestReviews", "reviews", "mergedBy", "mergeCommit", "mergeable",
+                  "headRefOid", "updatedAt", "url"):
+        assert field in body["query"], field
 
     old_main = workspace.git(repo, "rev-parse", "main").strip()
     if local == "other-branch":
@@ -387,7 +440,7 @@ def test_old_prs_are_polled_less_often(world):
 def test_a_polling_error_is_reported_once_and_the_pr_backs_off(world, monkeypatch):
     cid = world.change()
     world.open(cid)
-    monkeypatch.setattr(github, "_gh", lambda *a: (_ for _ in ()).throw(github.GitHubError("rate limited")))
+    monkeypatch.setattr(github, "_api", lambda *a: (_ for _ in ()).throw(github.GitHubError("rate limited")))
     for _ in range(2):
         db.run("UPDATE changes SET pr_checked_at=0 WHERE id=?", (cid,))
         orchestrator.poll_due()
@@ -430,7 +483,7 @@ def run_to_pr(monkeypatch, model) -> str:
 def test_full_change_on_a_github_cell_goes_from_g2_to_pr_open_with_no_console_g3(world, monkeypatch):
     cid = run_to_pr(monkeypatch, FakeModel())
     ch = orchestrator.get(cid)
-    body = world.gh.creates()[0][world.gh.creates()[0].index("--body") + 1]
+    body = world.gh.creates()[0]["body"]
     assert "R1: met" in body and "R2: met" in body and "Rounds: 2" in body and "Opened by WEAVE after automated checks" in body
     assert remote_ref(world, f"refs/heads/weave/{cid}")
     assert [g["data"]["gate"] for g in orchestrator.ledger(cid, "gate")] == ["G1", "G2"]  # no G3, no human click after G2
