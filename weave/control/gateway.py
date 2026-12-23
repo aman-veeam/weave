@@ -83,7 +83,9 @@ def _claude_cli(model, system, messages):
     blocks = [{"type": "text", "text": f"[{m['role'].upper()} {tag}]\n{m['content']}"} for m in messages]
     line = json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}, ensure_ascii=False) + "\n"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE_MESSAGING", "CLAUDE_CODE_SESSION"))}
-    with tempfile.TemporaryDirectory(prefix="weave-llm-") as cwd:  # empty dir: no CLAUDE.md, no repo to read
+    # Empty dir: no CLAUDE.md, no repo to read. On Windows a process the CLI leaves behind can still hold it as its
+    # working directory after the call returns; failing to delete a throwaway folder must not fail the change.
+    with tempfile.TemporaryDirectory(prefix="weave-llm-", ignore_cleanup_errors=True) as cwd:
         sp = os.path.join(cwd, "system.txt")
         with open(sp, "w", encoding="utf-8") as f:
             f.write(system)
@@ -283,7 +285,8 @@ def _claude_cli_tools(model, system, messages, tools, tool_choice):
         try:
             blocks = _cli_tool_calls(text, tools, must, forced)
         except ValueError as e:
-            errors.append(str(e)[:200])  # each retry re-sends the whole prompt: the trace keeps why, to fix the cause
+            # each retry re-sends the whole prompt: the trace keeps why, and how the reply began, to fix the cause
+            errors.append(f"{str(e)[:200]} | reply began: {text[:200]!r}")
             if attempt == CLI_TOOL_ATTEMPTS - 1:
                 raise ToolProtocolError(f"the model did not return valid tool calls after {CLI_TOOL_ATTEMPTS} "
                                         f"attempts: {e}", text, tin, tout, cost)

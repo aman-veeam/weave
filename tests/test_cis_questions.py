@@ -109,9 +109,11 @@ def test_an_option_that_was_not_offered_is_ignored(client, monkeypatch):  # noqa
 
 def test_console_accepts_several_spec_files(client, monkeypatch):  # noqa: F811
     monkeypatch.setitem(gateway.BACKENDS, config.BACKEND, lambda m, system, msgs: (json.dumps(CIS), 1, 1, 0.0))
-    home = client.get("/").text
-    assert home.count('type="file" name="file"') >= 2  # one picker per file: a picker used twice forgets its first file
-    csrf = re.search(r'name="csrf" value="([^"]+)"', home).group(1)
+    assert 'href="/change/new"' in client.get("/").text
+    form = client.get("/change/new").text
+    assert form.count('type="file" name="file"') >= 2  # one picker per file: a picker used twice forgets its first file
+    assert 'http-equiv="refresh"' not in form  # a reload would forget the picked files (the home page reloads)
+    csrf = re.search(r'name="csrf" value="([^"]+)"', form).group(1)
     empty = ("file", ("", b"", "application/octet-stream"))  # what a browser sends for a slot left empty
     r = client.post("/change/new", data={"csrf": csrf, "cell": "k8s-linux", "text": "Pasted extra."},
                     files=[("file", ("a.md", b"Restore one PVC by name.", "text/markdown")),

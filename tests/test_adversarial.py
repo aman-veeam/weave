@@ -338,7 +338,8 @@ def test_escalation_panel_offers_approve_with_the_open_items(client, tmp_path):
     orchestrator.log(built, "orchestrator", "checks", {"round": 0, "passed": False, "files": [],
                                                        "results": [{"name": evil, "ok": False, "detail": "x"}]})
     page = client.get(f"/change/{built}").text
-    assert "Approve anyway and merge" in page and f"/change/{built}/escalation/approve" in page and "Request changes" in page
+    assert "Override: approve and merge as it is" in page and f"/change/{built}/escalation/approve" in page
+    assert "Send feedback and continue" in page and "Raise budget and continue" not in page  # budget 0: no limit
     assert "Check failed: &lt;script&gt;" in page and "<script" not in page and " style=" not in page
     page = client.get(f"/change/{empty}").text
     assert "Escalated before anything was built" in page and "/escalation/approve" not in page

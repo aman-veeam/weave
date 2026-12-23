@@ -113,6 +113,24 @@ def dashboard():
         banner += '<div class="banner bad"><b>Global kill switch is ON.</b> No agent can call a model or a tool.</div>'
     if not intact:
         banner += f'<div class="banner bad">Audit chain BROKEN after {n} events: {e(why)}. Someone edited the audit store.</div>'
+    form = ('<div class="card"><h3>New change from a spec</h3><p>Upload one or more spec files or paste a spec; the Spec Analyst drafts the Change Intent Spec.</p><p><a class="btn primary" href="/change/new">New change</a></p></div>')
+    admin = (f'<div class="card"><h3>Control plane</h3><table class="kv"><tr><td>Model backend</td><td>{e(config.BACKEND)} '
+             f'<span class="muted">(tiers: {e(", ".join(f"{k}={v}" for k, v in config.MODEL_TIERS.items()))})</span></td></tr>'
+             f'<tr><td>Agents</td><td><a href="/live">{db.one("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]} running now</a></td></tr>'
+             f'<tr><td>Policy</td><td><a href="/policy">version {e(policy.rules().get("version", "?"))}</a></td></tr>'
+             f'<tr><td>Audit chain</td><td>{_badge("intact", "ok") if intact else _badge("BROKEN", "bad")} {n} events · '
+             f'<a href="/audit">view</a></td></tr><tr><td>Kill switch</td><td>'
+             + (_post("/admin/kill-all/off", "Release global kill switch", "primary") if kill_on else
+                _post("/admin/kill-all/on", "Kill all agents now", "danger")) + "</td></tr></table></div>")
+    table = (f'<div class="card"><h3>All changes</h3><table><tr><th>Change</th><th>Cell</th><th>Where it is</th><th>Risk</th>'
+             f'<th>Round</th><th>Cost</th></tr>{"".join(rows) or "<tr><td colspan=6 class=empty>No changes yet. Submit a spec above.</td></tr>"}</table></div>')
+    return _page("Changes", banner + stats + you_card + prs_card + f'<div class="cols">{form}{admin}</div>' + table, refresh=5 if running else 0)
+
+
+@app.get("/change/new", response_class=HTMLResponse)
+def new_change_page():
+    """The spec form on a page of its own: the home page reloads every few seconds while agents work, and a
+    reload forgets the files picked in a form."""
     opts = "".join(f'<option value="{e(cid)}">{e(cid)}: {e(c["workload"])} / {e(c["platform"])}</option>'
                    for cid, c in cells.all_cells().items())
     form = (f'<div class="card"><h3>New change from a spec</h3><form method="post" action="/change/new" enctype="multipart/form-data">'
@@ -127,17 +145,7 @@ def dashboard():
             f'<p><label>Title <input type="text" name="title" maxlength="120" placeholder="optional"></label></p>'
             f'<p><label>Cell <select name="cell"><option value="">auto (intent qualifier; asks you if unsure)</option>{opts}</select></label> '
             f'<button class="primary">Submit to Spec Analyst</button></p></form></div>')
-    admin = (f'<div class="card"><h3>Control plane</h3><table class="kv"><tr><td>Model backend</td><td>{e(config.BACKEND)} '
-             f'<span class="muted">(tiers: {e(", ".join(f"{k}={v}" for k, v in config.MODEL_TIERS.items()))})</span></td></tr>'
-             f'<tr><td>Agents</td><td><a href="/live">{db.one("SELECT COUNT(*) n FROM runs WHERE status='running'")["n"]} running now</a></td></tr>'
-             f'<tr><td>Policy</td><td><a href="/policy">version {e(policy.rules().get("version", "?"))}</a></td></tr>'
-             f'<tr><td>Audit chain</td><td>{_badge("intact", "ok") if intact else _badge("BROKEN", "bad")} {n} events · '
-             f'<a href="/audit">view</a></td></tr><tr><td>Kill switch</td><td>'
-             + (_post("/admin/kill-all/off", "Release global kill switch", "primary") if kill_on else
-                _post("/admin/kill-all/on", "Kill all agents now", "danger")) + "</td></tr></table></div>")
-    table = (f'<div class="card"><h3>All changes</h3><table><tr><th>Change</th><th>Cell</th><th>Where it is</th><th>Risk</th>'
-             f'<th>Round</th><th>Cost</th></tr>{"".join(rows) or "<tr><td colspan=6 class=empty>No changes yet. Submit a spec above.</td></tr>"}</table></div>')
-    return _page("Changes", banner + stats + you_card + prs_card + f'<div class="cols">{form}{admin}</div>' + table, refresh=5 if running else 0)
+    return _page("New change", form)
 
 
 @app.post("/change/new")
@@ -263,7 +271,7 @@ def _questions_form(ch) -> str:
             + (f'<p class="small muted">Why it matters: {e(q["why"])}</p>' if q["why"] else "")
             + opts
             + f'<p><label class="small">{"Details or another answer (optional)" if opts else "Your answer"}<br>'
-            f'<input type="text" name="ans_{qid}" maxlength="2000" style="width:100%"></label></p></fieldset>')
+            f'<input type="text" name="ans_{qid}" maxlength="2000" class="wide"></label></p></fieldset>')
     return (f'<form method="post" action="/change/{e(ch["id"])}/g1/answer"><input type="hidden" name="csrf" value="{_mac("csrf")}">'
             + "".join(blocks)
             + '<p><label class="small">Anything else the Spec Analyst should know (optional)<br>'
@@ -489,7 +497,7 @@ def change_page(cid: str):
                        f'({_money(policy.risk_profile(risk)["budget_usd"])}, policy.toml [risk.{e(risk)}]). {COST_NOTE}</span> '
                        + _post(f"/change/{cid}/budget", "Set budget", "primary" if used_up else "",
                                f'$<input type="number" name="amount" step="0.5" min="{ch["spent"] + 0.01:.2f}" '
-                               f'max="{config.MAX_CHANGE_BUDGET:.0f}" value="{suggest:.2f}" required style="width:90px"> '
+                               f'max="{config.MAX_CHANGE_BUDGET:.0f}" value="{suggest:.2f}" required class="money"> '
                                '<input type="text" name="comment" maxlength="500" placeholder="Why (optional)"> ')
                        + " " + _post(f"/change/{cid}/budget-control/off", "Stop budget control", "danger",
                                      '<input type="hidden" name="comment" value="">')
@@ -525,22 +533,14 @@ def change_page(cid: str):
         pr_note = ('<p>Approving pushes the branch <b>' + e(ch["branch"]) + '</b> to GitHub and opens a pull request. '
                    'Nothing is merged here: someone merges it on GitHub.</p>') if on_github else ""
         if st == "await_g3":
-            approve = pr_note + _post(f"/change/{cid}/g3/approve", verb, "primary", comment)
+            gate = (f'<div class="card you"><h3>G3: approve the pull request</h3>'
+                    + pr_note + _post(f"/change/{cid}/g3/approve", verb, "primary", comment)
+                    + "<h4>Or request changes (goes back to Development with your feedback)</h4>"
+                    + _post(f"/change/{cid}/g3/changes", "Request changes", "",
+                            '<textarea name="comment" required placeholder="What has to change?"></textarea>')
+                    + f"{_evidence_html(ch)}</div>")
         else:
-            open_items = orchestrator.unresolved(ch)
-            items = "".join(f"<li>{e(x)}</li>" for x in open_items) or "<li>Nothing recorded as open in this round.</li>"
-            approve = (f'<h4>Approve anyway and merge</h4><p>You accept the branch as it is. This overrides what the '
-                       f'agents could not resolve in round {ch["round"] + 1}:</p><div class="banner warn"><ul>{items}</ul></div>'
-                       + pr_note + _post(f"/change/{cid}/escalation/approve", verb, "primary",
-                               '<textarea name="comment" required placeholder="Why is it OK to merge despite this? (recorded in the audit trail)"></textarea>'))
-        gate = (f'<div class="card you"><h3>{"G3: approve the pull request" if st == "await_g3" else "Escalated: the agents stopped"}</h3>'
-                + approve
-                + "<h4>Or request changes (goes back to Development with your feedback)</h4>"
-                + _post(f"/change/{cid}/g3/changes", "Request changes", "",
-                        '<textarea name="comment" required placeholder="What has to change?"></textarea>')
-                + ('<p class="small muted">Retry from last safe step (above) gives the agents a fresh set of rounds without new feedback.</p>'
-                   if st == "escalated" else "")
-                + f"{_evidence_html(ch)}</div>")
+            gate = _escalation_html(ch, verb, pr_note)
     elif st == "escalated":
         gate = ('<div class="card you"><h3>Escalated before anything was built</h3><p>There is no branch to approve yet. '
                 'Use <b>Retry from last safe step</b> (above) to send the change back through intake or the plan gate, '
@@ -577,6 +577,38 @@ def change_page(cid: str):
             + f'<div class="card"><details><summary><b>Model calls</b> ({len(trace_rows)})</summary><table>{traces}</table></details></div>'
             + f'<details><summary class="muted">Original spec (normalized)</summary><pre class="code">{e(ch["spec_md"][:20000])}</pre></details>')
     return _page(ch["title"], body, refresh=4 if st in orchestrator.RUNNING else 0)
+
+
+def _escalation_html(ch, verb: str, pr_note: str) -> str:
+    """The agents stopped with a branch: why, what is not done, and the ways to finish it first. Opening the PR as it
+    is stays possible, but folded away as an override, since it ships whatever the list says is missing."""
+    cid = ch["id"]
+    open_items = orchestrator.unresolved(ch)
+    items = "".join(f"<li>{e(x)}</li>" for x in open_items) or "<li>Nothing recorded as open in this round.</li>"
+    budget_stop = not ch["budget_off"] and ch["budget"] > 0 and ch["spent"] >= ch["budget"]  # 0: no limit
+    fix = []
+    if budget_stop:
+        more = ch["spent"] + policy.risk_profile(ch["risk"] or "low")["budget_usd"]
+        fix.append('<p><b>The budget ran out.</b> Give the agents more room and they continue from where they stopped.</p>'
+                   + _post(f"/change/{cid}/continue/budget", "Raise budget and continue", "primary",
+                           f'$<input type="number" name="amount" step="0.5" min="{ch["spent"] + 0.01:.2f}" '
+                           f'max="{config.MAX_CHANGE_BUDGET:.0f}" value="{more:.2f}" required class="money"> ')
+                   + " " + _post(f"/change/{cid}/continue/no-budget", "Stop budget control and continue"))
+    fix.append("<p><b>Continue with your feedback.</b> Development gets the list above plus what you write.</p>"
+               + _post(f"/change/{cid}/g3/changes", "Send feedback and continue", "" if budget_stop else "primary",
+                       '<textarea name="comment" required placeholder="What has to change or be finished?"></textarea>'))
+    fix.append("<p><b>Or retry without new feedback:</b> a fresh set of rounds that answers the list above.</p>"
+               + _post(f"/change/{cid}/retry", "Retry from last safe step"))
+    override = (f'<details><summary><b>Override: {verb.lower()} as it is</b> '
+                f'<span class="muted">(not recommended: {len(open_items)} open item(s) above)</span></summary>'
+                f'<p>You accept the branch as it is and override every item listed above.</p>' + pr_note
+                + _post(f"/change/{cid}/escalation/approve", verb, "danger",
+                        '<textarea name="comment" required placeholder="Why is it OK despite the open items? '
+                        '(recorded in the audit trail)"></textarea>') + "</details>")
+    return (f'<div class="card you"><h3>Escalated: the agents stopped</h3>'
+            f'<p><b>Why:</b> {e(ch["note"])}</p>'
+            f'<h4>Not done in round {ch["round"] + 1}</h4><div class="banner warn"><ul>{items}</ul></div>'
+            f'<h4>Fix it and continue</h4>' + "".join(fix) + override + f"{_evidence_html(ch)}</div>")
 
 
 def human_card(cid: str) -> str:
@@ -692,6 +724,22 @@ def change_budget_control(cid: str, state: str, csrf: str = Form(...), comment: 
     if state not in ("on", "off"):
         raise HTTPException(404, "Unknown state")
     return _act(cid, csrf, orchestrator.set_budget_control, cid, state == "on", comment)
+
+
+@app.post("/change/{cid}/continue/budget")
+def continue_with_budget(cid: str, csrf: str = Form(...), amount: str = Form(...)):
+    def go():
+        orchestrator.set_budget(cid, amount, "raised to continue an escalated change")
+        orchestrator.retry(cid)
+    return _act(cid, csrf, go)
+
+
+@app.post("/change/{cid}/continue/no-budget")
+def continue_without_budget(cid: str, csrf: str = Form(...)):
+    def go():
+        orchestrator.set_budget_control(cid, False, "turned off to continue an escalated change")
+        orchestrator.retry(cid)
+    return _act(cid, csrf, go)
 
 
 @app.post("/admin/kill-all/{state}")

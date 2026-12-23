@@ -96,3 +96,53 @@ def test_console_stops_and_restores_budget_control(client, cell):  # noqa: F811
     assert "Budget control is OFF" in page and "no budget limit" in page and "no limit" in client.get("/").text
     assert client.post(f"/change/{cid}/budget-control/on", data={"csrf": csrf}).status_code == 303
     assert orchestrator.get(cid)["budget_off"] == 0
+
+
+def test_an_escalation_says_what_is_not_done_and_offers_to_finish_it_first(client, cell, monkeypatch):  # noqa: F811
+    """Budget ran out during review: Code Review and the Validator finished, Security did not, a Development task
+    failed and no tests were written. The panel must say all of that (not 'did not finish' for finished reviewers),
+    offer ways to continue first, and fold the PR override away."""
+    import time
+    import uuid
+    monkeypatch.setattr(orchestrator, "start", lambda cid, recover=False: None)
+    cid = _escalated(cell, 25.75, 25.60)
+    db.run("UPDATE changes SET round=1, worktree=?, note=? WHERE id=?", (str(cell["repo"]),
+           "Needs a human: budget of $25.60 for this change is used up ($25.75)", cid))
+    orchestrator.log(cid, "orchestrator", "checks", {"round": 1, "passed": True, "files": ["a.go"], "results": []})
+    orchestrator.log(cid, "test", "handoff", {"round": 1, "task": "test", "summary": "none", "tests": []})
+    orchestrator.log(cid, "development", "handoff", {"round": 1, "task": "R1-dev", "summary": "partial",
+                                                     "known_gaps": ["API wiring for interaction limits"]})
+    def run(task, agent, status, report=None):
+        db.run("INSERT INTO runs(id,change_id,cell,agent,task,tier,level,status,started,report) VALUES(?,?,?,?,?,?,?,?,?,?)",
+               (uuid.uuid4().hex[:12], cid, cell["id"], agent, task, "default", 1, status, time.time(),
+                json.dumps(report) if report else ""))
+    run("R1-review", "review", "finished", {"verdict": "request_changes", "summary": "only a first slice", "findings": [
+        {"id": "F1", "severity": "major", "file": "a.go", "line": 3, "comment": "unfinished"}]})
+    run("R1-validate", "validator", "finished", {"summary": "partial", "requirements": [
+        {"id": "R1", "verdict": "partial", "note": "no PATCH yet"}]})
+    run("R1-security", "security", "budget")
+    run("R1-dev", "development", "failed")
+
+    items = orchestrator.unresolved(orchestrator.get(cid))
+    assert "Development task R1-dev did not finish (failed)" in items
+    assert "Development R1-dev: known gap: API wiring for interaction limits" in items
+    assert "The Test agent wrote no tests" in items
+    assert "Code Review asked for changes: only a first slice" in items and any("F1 [major]" in x for x in items)
+    assert "Validator: R1 is partial: no PATCH yet" in items
+    assert "Security Audit did not finish in round 2" in items
+    assert not any("Code Review did not finish" in x or "Requirements Validator did not finish" in x for x in items)
+
+    page = client.get(f"/change/{cid}").text
+    assert page.index("Fix it and continue") < page.index("Raise budget and continue") < page.index("Override: approve")
+    assert "<details><summary><b>Override:" in page and "budget of $25.60 for this change is used up" in page
+    csrf = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+    assert client.post(f"/change/{cid}/continue/budget", data={"csrf": csrf, "amount": "40"}).status_code == 303
+    ch = orchestrator.get(cid)
+    assert ch["budget"] == 40.0 and ch["status"] == "building" and ch["round"] == 2
+    fb = orchestrator._feedback(ch)  # the next round gets the findings the judge never recorded
+    assert "F1 [major]" in fb and "R1 is partial" in fb
+
+    db.run("UPDATE changes SET status='escalated', spent=budget WHERE id=?", (cid,))
+    assert client.post(f"/change/{cid}/continue/no-budget", data={"csrf": csrf}).status_code == 303
+    ch = orchestrator.get(cid)
+    assert ch["budget_off"] == 1 and ch["status"] == "building"

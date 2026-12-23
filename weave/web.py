@@ -138,6 +138,7 @@ table.grid{width:auto;margin:8px 0}.grid td,.grid th{border:1px solid var(--line
 .fl-pill-rag i{width:auto;height:auto;border-radius:7px;padding:0 5px;font-size:9px;font-weight:700;background:#0e7490;color:#fff;line-height:14px}
 .fl-rag rect{fill:#0e7490;stroke:#fff;stroke-width:1.2}.fl-rag text{font-size:8.5px;font-weight:700;fill:#fff;letter-spacing:.4px}
 .fl-skip .fl-rag{opacity:.6}
+input.wide{width:100%}input.money{width:90px}
 fieldset{border:1px solid var(--line);border-radius:10px;padding:8px 14px;margin:10px 0}legend{font-weight:600;padding:0 6px}
 """
 

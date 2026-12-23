@@ -298,21 +298,21 @@ def _feedback(ch) -> str:
     if chk and not chk["passed"]:
         parts.append("FAILED DETERMINISTIC CHECKS:\n" + "\n".join(
             f"- {c['name']}: {c['detail'][-2500:]}" for c in chk["results"] if not c["ok"]))
-    rev = latest(ch["id"], "review", rnd)
+    rev = round_report(ch["id"], "review", rnd)
     if rev:
         fs = [f for f in rev.get("findings", []) if f.get("severity") in ("blocker", "major")]
         if fs:
             parts.append("CODE REVIEW FINDINGS (blocker/major, answer each):\n" + "\n".join(
                 f"- {f.get('id')} [{f.get('severity')}] {f.get('file')}:{f.get('line')} {f.get('comment')} "
                 f"Suggestion: {f.get('suggestion', '')}" for f in fs))
-    sec = latest(ch["id"], "security", rnd)
+    sec = round_report(ch["id"], "security", rnd)
     if sec:
         fs = [f for f in sec.get("findings", []) if f.get("severity") in ("critical", "high")]
         if fs:
             parts.append("SECURITY AUDIT FINDINGS (critical/high, answer each):\n" + "\n".join(
                 f"- {f.get('id')} [{f.get('severity')}] {f.get('cwe', '')} {f.get('file')}:{f.get('line')} "
                 f"{f.get('comment')} Suggestion: {f.get('suggestion', '')}" for f in fs))
-    val = latest(ch["id"], "validation", rnd)
+    val = round_report(ch["id"], "validation", rnd)
     if val and val.get("blocking"):
         parts.append("REQUIREMENTS VALIDATOR (blocking):\n" + "\n".join(f"- {b}" for b in val["blocking"]))
     hum = latest(ch["id"], "human_feedback", rnd)
@@ -444,22 +444,63 @@ def approve_g3(cid: str, comment: str = ""):
     _approve_and_merge(ch, "G3", comment, {})
 
 
+_REVIEW_TASKS = {"review": "review", "security": "security", "validation": "validate"}
+
+
+def round_report(cid: str, kind: str, rnd: int) -> dict | None:
+    """A reviewer's report for a round. The judge records all three together, so when one reviewer was stopped (budget,
+    error) the judge never ran: then the finished reviewers' reports come from their own runs, not lost."""
+    rep = latest(cid, kind, rnd)
+    if rep is not None:
+        return rep
+    row = db.one("SELECT report FROM runs WHERE change_id=? AND task=? AND status='finished' ORDER BY started DESC LIMIT 1",
+                 (cid, f"R{rnd}-{_REVIEW_TASKS[kind]}"))
+    if not row or not row["report"]:
+        return None
+    rep = json.loads(row["report"])
+    if kind == "validation" and "blocking" not in rep:  # the judge adds this; rebuild it from the verdicts
+        rep["blocking"] = [f"{v.get('id')} is {v.get('verdict')}: {v.get('note', '')}".strip()
+                           for v in rep.get("requirements", []) if isinstance(v, dict) and v.get("verdict") != "met"]
+    return rep
+
+
+def _builder_gaps(cid: str, rnd: int) -> list[str]:
+    """What the builders of a round left undone: tasks that did not finish, gaps they reported, missing tests."""
+    out = []
+    for r in db.rows("SELECT agent, task, status FROM runs WHERE change_id=? AND agent IN ('development','test') "
+                     "AND status!='finished' AND (task LIKE ? OR ?=0)", (cid, f"R{rnd}-%", rnd)):
+        why = {"budget": "stopped by the budget", "killed": "killed"}.get(r["status"], r["status"])
+        out.append(f"{r['agent'].title()} task {r['task']} did not finish ({why})")
+    for h in ledger(cid, "handoff"):
+        d = h["data"]
+        if d.get("round") != rnd:
+            continue
+        out += [f"Development {d.get('task')}: known gap: {g}" for g in (d.get("known_gaps") or [])[:5] if isinstance(g, str)]
+        if h["agent"] == "test" and not d.get("tests"):
+            out.append("The Test agent wrote no tests")
+    return out
+
+
 def unresolved(ch) -> list[str]:
     """What the agents had not resolved in the current round when the change stopped. A human who approves an
     escalation overrides exactly this list, so it is shown before the decision and recorded with it."""
     cid, rnd = ch["id"], ch["round"]
     out = []
+    gaps = _builder_gaps(cid, rnd)
     chk = latest(cid, "checks", rnd)
     if not chk:
-        return [f"The checks did not run in round {rnd + 1}: nothing in this round was tested or reviewed"]
+        return gaps + [f"The checks did not run in round {rnd + 1}: nothing in this round was tested or reviewed"]
     if not chk["passed"]:
-        return [f"Check failed: {c['name']}" for c in chk["results"] if not c["ok"]]
-    rev, val, sec = latest(cid, "review", rnd), latest(cid, "validation", rnd), latest(cid, "security", rnd)
+        return gaps + [f"Check failed: {c['name']}" for c in chk["results"] if not c["ok"]]
+    out = gaps
+    rev, val, sec = (round_report(cid, k, rnd) for k in ("review", "validation", "security"))
     for name, rep in (("Code Review", rev), ("Requirements Validator", val), ("Security Audit", sec)):
         if not rep:
             out.append(f"{name} did not finish in round {rnd + 1}")
+    if rev and rev.get("verdict") == "request_changes":
+        out.append(f"Code Review asked for changes: {str(rev.get('summary', ''))[:300]}")
     out += [f"Code Review {f.get('id')} [{f.get('severity')}] {f.get('file')}:{f.get('line')} {f.get('comment')}"
-            for f in (rev or {}).get("findings", []) if f.get("severity") in ("blocker", "major")]
+            for f in (rev or {}).get("findings", []) if isinstance(f, dict) and f.get("severity") in ("blocker", "major")]
     out += [f"Validator: {b}" for b in (val or {}).get("blocking", [])]
     out += [f"Security Audit {f.get('id')} [{f.get('severity')}] {f.get('cwe', '')} {f.get('file')}:{f.get('line')} "
             f"{f.get('comment')}" for f in (sec or {}).get("findings", []) if f.get("severity") in ("critical", "high")]
