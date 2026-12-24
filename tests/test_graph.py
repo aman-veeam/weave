@@ -5,6 +5,7 @@ import time
 import uuid
 from pathlib import Path
 
+import conftest
 from test_e2e import CIS, FakeModel, act, wait
 from weave import config, db
 from weave.cell import agents, orchestrator
@@ -17,6 +18,7 @@ def _change(cell, status):
     db.run("INSERT INTO changes(id,title,cell,status,created,updated,sponsor,spec_name,spec_hash,spec_md,cis,risk,"
            "ceiling,budget) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
            (cid, "t", cell["id"], status, 0, 0, "me", "s", "h", "m", json.dumps(CIS), "high", 3, 5.0))
+    conftest.MADE.append(cid)  # closed when the test ends
     return cid
 
 
@@ -110,7 +112,8 @@ def test_a_change_created_without_a_thread_enters_by_status(cell, monkeypatch):
 def test_graph_shape():
     g = change_graph.graph().get_graph()
     edges = {(e.source, e.target) for e in g.edges}
-    assert {("prepare_round", "dev"), ("prepare_round", "test"), ("dev", "commit"), ("test", "commit"),
+    assert ("prepare_round", "test") not in edges and ("dev", "commit") not in edges  # Test runs after Development
+    assert {("prepare_round", "dev"), ("dev", "test"), ("test", "commit"),
             ("review", "judge"), ("validate", "judge"), ("security", "judge"), ("check", "security"),
             ("check", "next_round"), ("next_round", "escalate"),
             ("judge", "gate_g3")} <= edges

@@ -54,7 +54,8 @@ MODEL_TIMEOUT_S = 600
 # native tool calls and prompt caching only with "anthropic". The demo backend scripts JSON actions and has no tool
 # calling, so it defaults to "classic".
 AGENT_RUNTIME = os.environ.get("WEAVE_AGENT_RUNTIME") or ("classic" if BACKEND == "demo" else "deep")
-MAX_REVIEW_ROUNDS = 3       # review loop: after this many rounds the change escalates to a human
+MAX_REVIEW_ROUNDS = 3       # review loop: rounds before the loop asks itself whether to go on
+AUTO_EXTRA_ROUNDS = 3       # more rounds it takes on its own while each one improves on the last; then a human decides
 AGENT_MAX_STEPS = 30        # model turns per agent task
 MAX_PARALLEL_TASKS = 3      # Development tasks of one plan wave that run at the same time
 # Context an agent keeps before its history is summarized (Deep Agents runtime, at 85% of this). Every step re-sends

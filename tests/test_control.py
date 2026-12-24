@@ -14,7 +14,7 @@ def test_policy_allows_in_scope_write(cell):
 def test_policy_denies_by_rule(cell):
     cases = [
         ("development", "write_file", {"path": "tests/test_x.py"}, "scope.write"),
-        ("development", "run_tests", {}, "tool.allowlist"),
+        ("review", "run_tests", {}, "tool.allowlist"),
         ("review", "write_file", {"path": "src/a.py"}, "tool.allowlist"),
         ("development", "read_file", {"path": "../outside.txt"}, "scope.escape"),
         ("development", "read_file", {"path": "C:/Windows/win.ini"}, "scope.escape"),
@@ -29,9 +29,9 @@ def test_policy_denies_by_rule(cell):
 
 
 def test_ceiling_lowers_autonomy(cell):
-    d = policy.check("test", "run_tests", {}, ch(ceiling=2), cell)
+    d = policy.check("test", "run_tests", {}, ch(ceiling=1), cell)
     assert not d.allowed and d.rule == "autonomy.ceiling"
-    assert policy.check("test", "run_tests", {}, ch(ceiling=3), cell).allowed
+    assert policy.check("test", "run_tests", {}, ch(ceiling=2), cell).allowed  # high-risk changes still run tests
 
 
 def test_global_kill_switch_blocks_everything(cell):

@@ -20,18 +20,28 @@ base_branch = "main"
 max_level = 3
 public_api = ["schemas/**", "cmd/**"]
 security_sensitive = ["**/auth/**", "**/crypto/**", "**/creds/**", "**/*token*", "**/githubapp/**"]
-checks = [["go", "build", "./..."], ["go", "vet", "./..."]]
+checks = [["go", "build", "./..."], ["go", "vet", "./..."], ["go", "test", "-count=1", "-timeout", "300s", "./..."]]
 test_command = ["go", "test", "-count=1", "-timeout", "300s", "./..."]
+test_path_command = ["go", "test", "-C", "{dir}", "-count=1", "-timeout", "300s", "./..."]   # run_tests(path)
 sandbox = "docker"
 sandbox_image = "weave-sandbox:github-workload"
 sandbox_dockerfile = "sandbox/Dockerfile.go"
 sandbox_tmp_exec = true                          # go test runs the test binaries it builds in /tmp
+go_build_cache = true                            # go build / go vet share a persistent build cache volume
 go_modules = ["."]
 sandbox_memory = "8g"
 sandbox_tmp = "6g"
 sandbox_cpus = "4"
 sandbox_pids = 2048
 check_timeout_s = 1800
+# Live-test lane (opt-in per change in the console): the e2e recorder against the test orgs, network to GitHub only.
+# Secrets: C:\weave-data\secrets\live\github-workload\env with GITHUB_APP_ID, GITHUB_INSTALLATION_ID,
+# GITHUB_ORG and GITHUB_PRIVATE_KEY_PATH=/secrets/<key>.pem (the .pem file in the same folder).
+live_command = ["go", "run", "./e2e"]
+live_hosts = ["api.github.com", "uploads.github.com"]
+live_env = { RECORD_FIXTURES = "tests/testdata/fixtures" }
+live_outputs = ["tests/testdata/fixtures/*.jsonl", "tests/testdata/fixtures/*.scope.json"]
+live_timeout_s = 1800
 
 [cells.github-workload.scope]
 development = ["cmd/**", "connector/**", "internal/**", "schemas/**"]
@@ -47,12 +57,14 @@ base_branch = "main"
 max_level = 3
 public_api = ["sdk/**", "schemas/**"]
 security_sensitive = ["creds/**", "**/auth/**", "**/crypto/**", "**/*token*"]
-checks = [["go", "build", "./..."], ["go", "vet", "./..."]]
+checks = [["go", "build", "./..."], ["go", "vet", "./..."], ["go", "test", "-count=1", "-timeout", "300s", "./..."]]
 test_command = ["go", "test", "-count=1", "-timeout", "300s", "./..."]
+test_path_command = ["go", "test", "-C", "{dir}", "-count=1", "-timeout", "300s", "./..."]   # run_tests(path)
 sandbox = "docker"
 sandbox_image = "weave-sandbox:rapid-workloads"
 sandbox_dockerfile = "sandbox/Dockerfile.go"
 sandbox_tmp_exec = true                          # go test runs the test binaries it builds in /tmp
+go_build_cache = true                            # go build / go vet share a persistent build cache volume
 go_modules = [".", "sdk"]
 sandbox_memory = "8g"
 sandbox_tmp = "6g"
@@ -75,7 +87,8 @@ max_level = 3
 public_api = ["ui/src/router/**"]
 security_sensitive = ["ui/src/**/auth/**", "ui/src/**/*token*"]
 # Run with the clone's root as /work; packages come from /node_modules in the image (sandbox/Dockerfile.node).
-checks = [["sh", "-c", "cd ui && node /node_modules/eslint/bin/eslint.js --no-eslintrc -c .eslintrc.js --ext .js,.vue --quiet src"]]
+checks = [["sh", "-c", "cd ui && node /node_modules/eslint/bin/eslint.js --no-eslintrc -c .eslintrc.js --ext .js,.vue --quiet src"],
+          ["sh", "-c", "cd ui && node /node_modules/jest/bin/jest.js --ci --cacheDirectory=/tmp/jest"]]
 test_command = ["sh", "-c", "cd ui && node /node_modules/jest/bin/jest.js --ci --cacheDirectory=/tmp/jest"]
 sandbox = "docker"
 sandbox_image = "weave-sandbox:dcc-frontend"
@@ -102,12 +115,15 @@ max_level = 3
 public_api = ["priv/config-api/controllers/**", "priv/db-schema/migrations/**"]
 security_sensitive = ["**/auth/**", "**/crypto/**", "**/rbac-resources/**", "**/*token*", "priv/access-management/**"]
 # 69 Go modules and no go.work: checks cover the modules the GitHub work lives in (add more to go_modules and here).
-checks = [["sh", "-c", "cd priv/config-api && go build ./... && cd ../connectors && go build ./..."]]
+checks = [["sh", "-c", "cd priv/config-api && go build ./... && cd ../connectors && go build ./..."],
+          ["sh", "-c", "cd priv/config-api && go test -count=1 -timeout 300s ./... && cd ../connectors && go test -count=1 -timeout 300s ./..."]]
+test_path_command = ["go", "test", "-C", "{dir}", "-count=1", "-timeout", "300s", "./..."]   # run_tests(path)
 test_command = ["sh", "-c", "cd priv/config-api && go test -count=1 -timeout 300s ./... && cd ../connectors && go test -count=1 -timeout 300s ./..."]
 sandbox = "docker"
 sandbox_image = "weave-sandbox:dcc-backend"
 sandbox_dockerfile = "sandbox/Dockerfile.go"
 sandbox_tmp_exec = true                          # go test runs the test binaries it builds in /tmp
+go_build_cache = true                            # go build / go vet share a persistent build cache volume
 go_modules = ["priv/config-api", "priv/connectors"]
 sandbox_memory = "12g"
 sandbox_tmp = "8g"

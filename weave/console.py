@@ -25,7 +25,7 @@ SPEC_SLOTS = 5  # one file picker each: a browser replaces a picker's files when
 CID = re.compile(r"^\d{6}-[0-9a-f]{6}$")
 TID = re.compile(r"^[0-9a-f]{16}$")
 FLOW = [("intake", "Spec Analyst"), ("await_g1", "G1 sign CIS"), ("planning", "Planner"), ("await_g2", "G2 plan"),
-        ("building", "Dev + Test"), ("checking", "Checks"), ("reviewing", "Review + Validator"), ("await_g3", "G3 PR"),
+        ("building", "Dev → Test"), ("checking", "Checks"), ("reviewing", "Review + Validator"), ("await_g3", "G3 PR"),
         ("merged", "Merged")]
 STATUS_CLS = {"merged": "ok", "approved": "ok", "pr_open": "info", "await_g1": "warn", "await_g2": "warn", "await_g3": "warn",
               "escalated": "bad", "failed": "bad", "killed": "bad", "rejected": "bad"}
@@ -51,7 +51,7 @@ def _money(v: float) -> str:
 
 STATUS_LABEL = {"intake": "Spec Analyst is reading the spec", "await_g1": "Waiting for you: sign the spec (G1)",
                 "planning": "Planner is drafting the plan", "await_g2": "Waiting for you: approve the plan (G2)",
-                "building": "Development + Test are working", "checking": "Running deterministic checks",
+                "building": "Development, then Test, are working", "checking": "Running deterministic checks",
                 "reviewing": "Code Review, Validator and Security Audit are reviewing", "await_g3": "Waiting for you: approve the PR (G3)",
                 "escalated": "Needs you: agents stopped", "merged": "Merged", "approved": "Approved (merge by hand)", "pr_open": "PR open on GitHub (merge there)",
                 "rejected": "Rejected", "failed": "Failed", "killed": "Killed"}
@@ -60,7 +60,7 @@ YOU_NEED = {"await_g1": ("Sign the Change Intent Spec", "Check the requirements,
             "await_g2": ("Approve the plan", "Check the task list and interface contracts, then approve or send it back."),
             "await_g3": ("Approve the pull request", "Check the diff, test results, traceability and review findings. "
                                                      "Approving merges it (a GitHub cell: opens the pull request)."),
-            "escalated": ("Decide what happens next", "The agents stopped and need a human: approve and merge anyway, request changes, retry or reject.")}
+            "escalated": ("Decide what happens next", "The build loop is stuck: rounds stopped getting better. Send feedback, retry, approve anyway or reject.")}
 
 
 def status_badge(st: str) -> str:
@@ -93,7 +93,8 @@ def dashboard():
         for ch in waiting)
     you_card = (f'<div class="card you" id="you"><h3>Waiting for you ({len(waiting)})</h3><table>{you}</table></div>' if waiting else
                 '<div class="card" id="you"><h3>Waiting for you</h3><p class="empty">Nothing needs a human decision right now. '
-                'Agents never pass a gate on their own: G1, G2 and G3 always wait here for you.</p></div>')
+                'You sign each spec (with its plan) and review each PR; the build, test and review loop in between runs '
+                'on its own and only comes back here when it is stuck.</p></div>')
     prs = "".join(
         f'<tr><td><a href="/change/{ch["id"]}"><b>{e(ch["title"])}</b></a><br><span class="muted">{ch["id"]}</span></td>'
         f'<td>{_pr_link(ch)}</td><td>{_days(ch["pr_opened_at"])}</td><td>{e(ch["pr_decision"] or "no review yet")}</td></tr>'
@@ -204,12 +205,26 @@ def _intent_html(i) -> str:
             f'<span class="muted">{e("; ".join(map(str, i.get("risk_hint_why") or [])))}</span>{rows}')
 
 
+def _human_picker(ch) -> str:
+    """At G1 the author decides which requirements a person checks before merge (the agents work offline)."""
+    rows = "".join(f'<label class="small"><input type="checkbox" name="human" value="{e(r["id"])}"'
+                   f'{" checked" if r.get("verify") == "human" else ""}> <b>{e(r["id"])}</b> {e(r["text"][:160])}</label><br>'
+                   for r in ch["cis"].get("requirements", []))
+    return ('<input type="hidden" name="human_set" value="1"><details><summary>Checked by a person before merge '
+            f'({sum(r.get("verify") == "human" for r in ch["cis"].get("requirements", []))})</summary>'
+            '<p class="small muted">Tick what only a person can check: a live API, a real account, a look by eye. '
+            'Agents never block on these; they become a checklist on the PR. The live-test lane (below the change '
+            'header) can record fixtures for them.</p>' + rows + '</details>')
+
+
 def _cis_html(ch) -> str:
     c, s = ch["cis"], ch["cis"].get("sentences", {})
     if not c.get("requirements"):
         return '<p class="muted">The Spec Analyst has not drafted the CIS yet.</p>'
-    reqs = "".join(f'<tr><td><b>{e(r["id"])}</b>{" " + _badge("must") if r.get("must", True) else ""}</td><td>{e(r["text"])}</td>'
-                   f'<td>{_src(r, s)}</td></tr>' for r in c["requirements"])
+    reqs = "".join(f'<tr><td><b>{e(r["id"])}</b>{" " + _badge("must") if r.get("must", True) else ""}'
+                   f'{" " + _badge("human check", "warn") if r.get("verify") == "human" else ""}</td><td>{e(r["text"])}'
+                   + (f'<br><span class="small muted">Checked by a person before merge. How: {e(r.get("how") or "not given")}</span>'
+                      if r.get("verify") == "human" else "") + f'</td><td>{_src(r, s)}</td></tr>' for r in c["requirements"])
     acc = "".join(f'<tr><td>{e(str(a.get("requirement")))}</td><td><b>Given</b> {e(str(a.get("given")))} <b>When</b> '
                   f'{e(str(a.get("when")))} <b>Then</b> {e(str(a.get("then")))}</td><td>{_src(a, s)}</td></tr>' for a in c["acceptance"])
     lst = lambda xs: "".join(f"<li>{e(x['text'])} {_src(x, s)}</li>" for x in xs) or "<li class=muted>none</li>"
@@ -514,6 +529,7 @@ def change_page(cid: str):
         sign = ((f'<div class="banner warn">{n_open} question(s) are still open. If you sign now, agents work without '
                  f'those answers.</div>' if n_open else "")
                 + _post(f"/change/{cid}/g1/approve", "Sign CIS" + (" and approve plan" if fast else ""), "" if n_open else "primary",
+                        _human_picker(ch) +
                         f'<label>Autonomy ceiling (lower only) <select name="ceiling">{lv}</select></label> {comment}'))
         gate = (f'<div class="card you"><h3>{"G1 + G2 (fast lane)" if fast else "G1"}: sign the Change Intent Spec</h3>'
                 + (f'<h4>1. Answer the open questions ({n_open})</h4>' if n_open else
@@ -534,7 +550,7 @@ def change_page(cid: str):
                    'Nothing is merged here: someone merges it on GitHub.</p>') if on_github else ""
         if st == "await_g3":
             gate = (f'<div class="card you"><h3>G3: approve the pull request</h3>'
-                    + pr_note + _post(f"/change/{cid}/g3/approve", verb, "primary", comment)
+                    + pr_note + _human_checks_html(ch) + _post(f"/change/{cid}/g3/approve", verb, "primary", comment)
                     + "<h4>Or request changes (goes back to Development with your feedback)</h4>"
                     + _post(f"/change/{cid}/g3/changes", "Request changes", "",
                             '<textarea name="comment" required placeholder="What has to change?"></textarea>')
@@ -561,8 +577,10 @@ def change_page(cid: str):
                      for t in trace_rows)
     head = (f'<h2>{e(ch["title"])}</h2><p class="muted">{cid} · cell {e(ch["cell"] or "routing")} · sponsor {e(ch["sponsor"])} · '
             f'{_money(ch["spent"])} {"spent, no budget limit" if ch["budget_off"] else "of " + _money(ch["budget"])} · {ch["tokens"]} tokens · '
-            f'{"agents working" if active else "idle"} · <a href="/change/{cid}/flow">live flow</a> · <a href="/audit?change={cid}">audit trail</a></p>')
-    body = (head + _steps(ch) + banner + _pr_card(ch) + f'<p>{" ".join(ctl)}</p>' + budget_form + gate + flow_pages.flow_card(ch) + rag_pages.change_card(ch)
+            f'{"agents working" if active else "idle"}'
+            + (f' · round {ch["round"] + 1} of {orchestrator._round_limit(ch)}, automatic' if ch["worktree"] and st in orchestrator.RUNNING else "")
+            + f' · <a href="/change/{cid}/flow">live flow</a> · <a href="/audit?change={cid}">audit trail</a></p>')
+    body = (head + _steps(ch) + banner + _pr_card(ch) + f'<p>{" ".join(ctl)}</p>' + budget_form + _live_card(ch) + gate + flow_pages.flow_card(ch) + rag_pages.change_card(ch)
             + f'<div class="card"><details {"open" if st == "await_g1" else ""}><summary><b>Change Intent Spec</b></summary>{_cis_html(ch)}</details></div>'
             + f'<div class="card"><details {"open" if st in ("await_g2", "await_g1") else ""}><summary><b>Plan (task DAG)</b></summary>{_plan_html(ch)}</details></div>'
             + (f'<div class="card"><details><summary><b>Evidence</b></summary>{_evidence_html(ch)}</details></div>' if st not in ("await_g3", "escalated") and ch["worktree"] else "")
@@ -599,6 +617,17 @@ def _escalation_html(ch, verb: str, pr_note: str) -> str:
                        '<textarea name="comment" required placeholder="What has to change or be finished?"></textarea>'))
     fix.append("<p><b>Or retry without new feedback:</b> a fresh set of rounds that answers the list above.</p>"
                + _post(f"/change/{cid}/retry", "Retry from last safe step"))
+    agent_reqs = [r for r in ch["cis"]["requirements"] if r.get("verify") != "human"]
+    if agent_reqs:
+        boxes = "".join(f'<label class="small"><input type="checkbox" name="ids" value="{e(r["id"])}"> <b>{e(r["id"])}</b> '
+                        f'{e(r["text"][:160])}</label><br>' for r in agent_reqs)
+        fix.append("<details><summary><b>Some items need a live system or a person?</b> Move them to human checks</summary>"
+                   "<p class=\"small muted\">Agents work offline and can never verify against a live API or a real account. "
+                   "Moved requirements stop blocking; they become a checklist on the PR. This amends the signed CIS and "
+                   "is recorded. Then continue with one of the buttons above.</p>"
+                   + _post(f"/change/{cid}/human-checks", "Move to human checks", "", boxes +
+                           '<input type="text" name="comment" required maxlength="500" class="wide" placeholder="Why do these need a person?">')
+                   + "</details>")
     override = (f'<details><summary><b>Override: {verb.lower()} as it is</b> '
                 f'<span class="muted">(not recommended: {len(open_items)} open item(s) above)</span></summary>'
                 f'<p>You accept the branch as it is and override every item listed above.</p>' + pr_note
@@ -608,7 +637,52 @@ def _escalation_html(ch, verb: str, pr_note: str) -> str:
     return (f'<div class="card you"><h3>Escalated: the agents stopped</h3>'
             f'<p><b>Why:</b> {e(ch["note"])}</p>'
             f'<h4>Not done in round {ch["round"] + 1}</h4><div class="banner warn"><ul>{items}</ul></div>'
+            + _human_checks_html(ch) +
             f'<h4>Fix it and continue</h4>' + "".join(fix) + override + f"{_evidence_html(ch)}</div>")
+
+
+def _live_card(ch) -> str:
+    """The opt-in live-test lane of one change: off by default; a human turns it on with the exact runs to make."""
+    cell = cells.all_cells().get(ch["cell"], {})
+    if not cell.get("live_command") or ch["status"] in ("merged", "rejected"):
+        return ""
+    cid, cmd = ch["id"], " ".join(cell["live_command"])
+    hosts = ", ".join(cell.get("live_hosts", ["api.github.com"]))
+    env = workspace.live_secrets(cell) / "env"
+    setup = ("" if env.is_file() else f'<br><b>Not set up yet:</b> create <code>{e(str(env))}</code> with KEY=VALUE lines; '
+             'key files go in the same folder and appear at /secrets inside the run.')
+    last = orchestrator.latest(cid, "live")
+    results = "".join(f'<li><code>{e(r["cmd"])}</code>: exit {r["code"]}' + (f', recorded {e(", ".join(r["files"]))}' if r["files"] else "")
+                      + "</li>" for r in (last or {}).get("results", []))
+    results = f'<p class="small">Last live runs (round {last["round"] + 1}):</p><ul class="small">{results}</ul>' if last else ""
+    if ch["live_lane"]:
+        runs = "".join(f"<li><code>{e(cmd + ' ' + ' '.join(a))}</code></li>" for a in ch["live_runs"])
+        return (f'<div class="banner warn"><b>Live-test lane is ON</b> for this change. After every commit WEAVE runs:'
+                f'<ul class="small">{runs}</ul><span class="small">Network: only {e(hosts)}, through the allowlist proxy. '
+                f'Credentials: the live secrets of {e(ch["cell"])}. Agent-written code runs with them.</span>{setup}{results}'
+                + _post(f"/change/{cid}/live-lane/off", "Turn the live-test lane off", "", '<input type="hidden" name="comment" value="">')
+                + "</div>")
+    return (f'<details><summary><b>Live-test lane</b> <span class="muted">(off: agents work offline)</span></summary>'
+            f'<p class="small">Turn it on to run the live command of {e(ch["cell"])} (<code>{e(cmd)}</code>) after every '
+            f'commit, against the real service: verify API behaviour, record fixtures. The run can reach only {e(hosts)} and '
+            'uses the cell\'s live secrets; files matching the cell\'s live outputs are committed. <b>Agent-written code '
+            'runs with those credentials</b>, so give them a test account only.</p>' + setup + results
+            + _post(f"/change/{cid}/live-lane/on", "Turn the live-test lane on", "",
+                    '<textarea name="runs" required placeholder="One run per line: the arguments after the live command, '
+                    'e.g. -run-roundtrip organization_repository_setting"></textarea>'
+                    '<input type="text" name="comment" maxlength="500" class="wide" placeholder="Why (optional)">')
+            + "</details>")
+
+
+def _human_checks_html(ch) -> str:
+    """Requirements a person checks before merge: never blocking, always visible where the merge is decided."""
+    human = [r for r in ch["cis"]["requirements"] if r.get("verify") == "human"]
+    if not human:
+        return ""
+    rows = "".join(f'<li><b>{e(r["id"])}</b> {e(r["text"])}' + (f'<br><span class="small muted">How: {e(r["how"])}</span>' if r.get("how") else "")
+                   + "</li>" for r in human)
+    return (f'<h4>Checked by a person before merge ({len(human)})</h4><p class="small muted">Not blocking: the agents '
+            f'work offline. These are on the PR as a checklist.</p><ul>{rows}</ul>')
 
 
 def human_card(cid: str) -> str:
@@ -624,7 +698,8 @@ def human_card(cid: str) -> str:
         rows.append(f'<tr><td>{_badge(pending, "human")}</td><td>{_badge("waiting for you", "human")}</td><td colspan=2 class="small">'
                     f'Agents are stopped at this gate until a human decides (panel above).</td></tr>')
     return (f'<div class="card"><h3>Human decisions</h3><p class="muted">Agents can only stop at a gate; only a human can pass it. '
-            f'G1 signs the scope, G2 approves the plan, G3 approves the merge.</p>'
+            f'G1 signs the scope and the plan (critical risk: G2 approves the plan separately), G3 approves the merge. '
+            f'The orchestrator may move a requirement it cannot verify offline to the PR checklist; that shows here too.</p>'
             f'<table><tr><th>Gate</th><th>Decision</th><th>Who / when</th><th>Comment</th></tr>'
             f'{"".join(rows) or "<tr><td colspan=4 class=empty>No human decision yet.</td></tr>"}</table></div>')
 
@@ -640,8 +715,9 @@ def _act(cid: str, csrf: str, fn, *args):
 
 
 @app.post("/change/{cid}/g1/approve")
-def g1_approve(cid: str, csrf: str = Form(...), ceiling: int = Form(...), comment: str = Form("")):
-    return _act(cid, csrf, orchestrator.approve_g1, cid, ceiling, comment)
+def g1_approve(cid: str, csrf: str = Form(...), ceiling: int = Form(...), comment: str = Form(""),
+               human: list[str] = Form([]), human_set: str = Form("")):
+    return _act(cid, csrf, orchestrator.approve_g1, cid, ceiling, comment, human if human_set else None)
 
 
 @app.post("/change/{cid}/g1/answer")
@@ -656,6 +732,11 @@ async def g1_answer(cid: str, request: Request):
         answers[q["id"]] = f"{picked}: {text}" if picked and text else picked or text
     return await run_in_threadpool(_act, cid, str(form.get("csrf") or ""), orchestrator.answer_g1, cid, answers,
                                    str(form.get("note") or ""))
+
+
+@app.post("/change/{cid}/human-checks")
+def human_checks(cid: str, csrf: str = Form(...), comment: str = Form(""), ids: list[str] = Form([])):
+    return _act(cid, csrf, orchestrator.set_human_checks, cid, ids, comment)
 
 
 @app.post("/change/{cid}/g2/approve")
@@ -724,6 +805,13 @@ def change_budget_control(cid: str, state: str, csrf: str = Form(...), comment: 
     if state not in ("on", "off"):
         raise HTTPException(404, "Unknown state")
     return _act(cid, csrf, orchestrator.set_budget_control, cid, state == "on", comment)
+
+
+@app.post("/change/{cid}/live-lane/{state}")
+def change_live_lane(cid: str, state: str, csrf: str = Form(...), runs: str = Form(""), comment: str = Form("")):
+    if state not in ("on", "off"):
+        raise HTTPException(404, "Unknown state")
+    return _act(cid, csrf, orchestrator.set_live_lane, cid, state == "on", runs, comment)
 
 
 @app.post("/change/{cid}/continue/budget")

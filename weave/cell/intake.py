@@ -8,7 +8,7 @@ import re
 
 from ..control import audit, gateway, policy
 from ..knowledge import codegraph, docmodel, parse
-from . import cells, intent, schema
+from . import cells, intent, schema, workspace
 
 
 def to_markdown(filename: str, data: bytes) -> str:
@@ -75,6 +75,10 @@ Rules:
 - Only state what the spec states. Anything unclear or missing becomes a question, never a silent assumption.
 - Requirements are numbered, testable statements: R1, R2, ... Each cites the sentence ids it comes from.
 - Acceptance criteria are Given/When/Then, at least one per requirement.
+- "verify": the agents that build the change work offline in a sandbox, with no network and no credentials. A
+  requirement that can only be checked against a live external system, a real account, real hardware or by hand
+  (confirm an API's behaviour on a live org, record API fixtures against a test account, check a UI by eye) is
+  "verify": "human", with "how": one or two sentences on how a person checks it. Everything else is "agent".
 - "entities" are code names the spec mentions or clearly implies (classes, functions, files, endpoints, configs).
 - change_type is one of feature, bugfix, refactor, perf, security.
 - The spec may be several files, each under a "# Spec file: <name>" heading. Read them together as one spec.
@@ -93,12 +97,27 @@ Rules:
 
 Reply with exactly one JSON object:
 {"title": str, "workload": str, "platform": str, "feature": str, "change_type": str,
- "requirements": [{"id": "R1", "text": str, "must": true, "source": ["S3"]}],
+ "requirements": [{"id": "R1", "text": str, "must": true, "verify": "agent|human", "how": str, "source": ["S3"]}],
  "acceptance": [{"requirement": "R1", "given": str, "when": str, "then": str, "source": ["S4"]}],
  "constraints": [{"text": str, "source": ["S6"]}], "out_of_scope": [{"text": str, "source": ["S7"]}],
  "entities": [str],
  "questions": [{"text": str, "why": str, "kind": "decision", "options": [str], "source": ["S9"]}],
  "notes": [str], "warnings": [str]}"""
+
+
+_CODE = (".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".java", ".kt", ".cs", ".rs", ".rb", ".php", ".yaml", ".yml", ".json", ".toml")
+
+
+def grep_files(cell: dict, name: str, sha: str, limit: int = 5) -> list[str]:
+    """Exact text search of the repo at the code graph's commit. The graph indexes functions, types and methods; this
+    also finds constants, variables, config and JSON keys, so the author is only asked about names that appear
+    nowhere in the code."""
+    if not name or len(name) > 200 or not sha:
+        return []
+    out = workspace.git(cell["repo"], "grep", "-z", "-l", "-I", "-F", "-e", name, sha, check=False)
+    files = [p.split(":", 1)[1] for p in out.split("\0") if ":" in p]
+    files.sort(key=lambda f: (not f.endswith(_CODE), f))  # code before docs: that is what the Planner needs
+    return [f for f in files if not workspace.hidden(f)][:limit]
 
 
 def classify_risk(cell: dict, cis: dict, imp: dict) -> tuple[str, list[str]]:
@@ -148,10 +167,12 @@ def analyze(change: dict, extra_answers: list[dict] | str = "") -> dict:
     codegraph.build(cell)
 
     resolved, unresolved = {}, []
+    sha = codegraph.stats(cell_id)["sha"]
     for name in cis["entities"][:30]:
         hits = codegraph.find(cell_id, str(name), 3)
-        if hits:
-            resolved[str(name)] = [h["id"] for h in hits]
+        files = [] if hits else grep_files(cell, str(name), sha)
+        if hits or files:
+            resolved[str(name)] = [h["id"] for h in hits] or [f"file:{f}" for f in files]
         else:
             unresolved.append(str(name))
     imp = codegraph.impact(cell_id, [i for ids in resolved.values() for i in ids])

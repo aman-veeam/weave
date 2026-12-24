@@ -1,8 +1,10 @@
 """Orchestrator: the API for each change. The flow itself is the LangGraph change graph (weave/graph/change_graph.py).
 
-intake -> await_g1 -> planning -> await_g2 -> building -> checking -> reviewing -> await_g3 -> merged
-Any blocking check or finding loops back to building (max MAX_REVIEW_ROUNDS) and then escalates to a human.
-Low-risk changes take the fast lane: the plan is drafted during intake and G1+G2 are one approval.
+intake -> await_g1 -> building (Development, then Test) -> checking -> reviewing -> await_g3 / pr_open -> merged
+Any blocking check or finding loops back to building on its own: MAX_REVIEW_ROUNDS rounds, plus up to
+AUTO_EXTRA_ROUNDS more while each round improves on the last. Only a stuck loop escalates to a human.
+The fast lane (every risk class but critical): the plan is drafted during intake and G1+G2 are one approval.
+Critical risk keeps planning -> await_g2 as a separate plan approval.
 A cell with a GitHub `url` has no console G3: when the checks and reviews pass, WEAVE opens a pull request (pr_open)
 and the approval and merge happen on GitHub. watch_prs reads the PR from then on (merged, closed, changes requested)
 and keeps everything it needs in the changes row, so a restart loses nothing. A cell without a url keeps G3 in the
@@ -15,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import traceback
@@ -59,11 +62,12 @@ def get(cid: str) -> dict | None:
     ch = db.one("SELECT * FROM changes WHERE id=?", (cid,))
     if ch:
         ch["cis"], ch["plan"] = json.loads(ch["cis"]), json.loads(ch["plan"])
+        ch["live_runs"] = json.loads(ch.get("live_runs") or "[]")
     return ch
 
 
 def update(cid: str, **fields):
-    for k in ("cis", "plan"):
+    for k in ("cis", "plan", "live_runs"):
         if k in fields:
             fields[k] = db.dumps(fields[k])
     fields["updated"] = time.time()
@@ -74,6 +78,12 @@ def update(cid: str, **fields):
 def set_status(cid: str, status: str, note: str = "", actor: str = "orchestrator"):
     audit.record(actor, "change.status", cid, status=status, note=note[:500])
     update(cid, status=status, note=note[:2000])
+    if status in ("merged", "rejected"):
+        ch = get(cid)
+        try:
+            workspace.drop_go_cache(cells.get(ch["cell"]), cid)
+        except (KeyError, TypeError, OSError, subprocess.SubprocessError):
+            pass
 
 
 def log(cid: str, agent: str, kind: str, data):
@@ -171,7 +181,10 @@ def _drive(cid: str, recover: bool = False):
 
 def _cis_text(ch) -> str:
     c = ch["cis"]
-    reqs = "\n".join(f"- {r['id']}{' (must)' if r.get('must', True) else ''}: {r['text']}" for r in c["requirements"])
+    reqs = "\n".join(f"- {r['id']}{' (must)' if r.get('must', True) else ''}"
+                     f"{' [HUMAN-VERIFIED: a person checks this before merge; agents build what it needs, but do not' if r.get('verify') == 'human' else ''}"
+                     f"{' report the missing live check as a problem]' if r.get('verify') == 'human' else ''}: {r['text']}"
+                     for r in c["requirements"])
     acc = "\n".join(f"- {a.get('requirement')}: GIVEN {a.get('given')} WHEN {a.get('when')} THEN {a.get('then')}"
                     for a in c["acceptance"])
     cons = "\n".join(f"- {x['text']}" for x in c["constraints"]) or "- none"
@@ -330,7 +343,7 @@ def _round_limit(ch) -> int:
 def traceability(ch, files: list[str], wt) -> list[dict]:
     """Deterministic matrix: requirement -> code files claimed by handoffs/plan, and tests that name it."""
     handoffs = [h["data"] for h in ledger(ch["id"], "handoff")]
-    test_files = [f for f in files if f.startswith("tests/") or "/test_" in f or f.startswith("test_")]
+    test_files = [f for f in files if codegraph._is_test(f) or "/test_" in f]  # Go *_test.go, JS *.spec.js too
     rows = []
     for r in ch["cis"]["requirements"]:
         rid = r["id"]
@@ -366,7 +379,9 @@ def _gate(cid: str, gate: str, verdict: str, comment: str, evidence: dict, who: 
 
 
 @_serial
-def approve_g1(cid: str, ceiling: int | None = None, comment: str = ""):
+def approve_g1(cid: str, ceiling: int | None = None, comment: str = "", human_ids: list[str] | None = None):
+    """human_ids: the requirements a person checks before merge, as the author ticked them (None: keep the Spec
+    Analyst's choice). Part of the signed CIS."""
     ch = get(cid)
     if not ch or ch["status"] != "await_g1":
         raise GateError("This change is not waiting for G1")
@@ -374,7 +389,11 @@ def approve_g1(cid: str, ceiling: int | None = None, comment: str = ""):
         if ceiling > ch["ceiling"] or ceiling < 0:
             raise GateError("The autonomy ceiling can only be lowered, never raised")
         ch["ceiling"] = ceiling
-    cis = dict(ch["cis"], ceiling=ch["ceiling"], approved_by=human(), approved_at=time.time())
+    reqs = ch["cis"]["requirements"]
+    if human_ids is not None:
+        reqs = [dict(r, verify="human" if r["id"] in human_ids else "agent",
+                     how=r.get("how", "") if r["id"] in human_ids else "") for r in reqs]
+    cis = dict(ch["cis"], requirements=reqs, ceiling=ch["ceiling"], approved_by=human(), approved_at=time.time())
     cis_hash = hashlib.sha256(db.dumps(cis).encode()).hexdigest()
     fast = bool(ch["plan"].get("tasks"))
     _gate(cid, "G1+G2" if fast else "G1", "approved", comment, {"cis_sha256": cis_hash, "ceiling": ch["ceiling"]})
@@ -481,6 +500,12 @@ def _builder_gaps(cid: str, rnd: int) -> list[str]:
     return out
 
 
+def _where(f: dict) -> str:
+    """'file:line ' for a finding, leaving out what the reviewer did not give (never 'None')."""
+    file, line = f.get("file") or "", f.get("line")
+    return f"{file}{f':{line}' if file and line else ''} " if file else ""
+
+
 def unresolved(ch) -> list[str]:
     """What the agents had not resolved in the current round when the change stopped. A human who approves an
     escalation overrides exactly this list, so it is shown before the decision and recorded with it."""
@@ -499,10 +524,10 @@ def unresolved(ch) -> list[str]:
             out.append(f"{name} did not finish in round {rnd + 1}")
     if rev and rev.get("verdict") == "request_changes":
         out.append(f"Code Review asked for changes: {str(rev.get('summary', ''))[:300]}")
-    out += [f"Code Review {f.get('id')} [{f.get('severity')}] {f.get('file')}:{f.get('line')} {f.get('comment')}"
+    out += [f"Code Review {f.get('id')} [{f.get('severity')}] {_where(f)}{f.get('comment')}"
             for f in (rev or {}).get("findings", []) if isinstance(f, dict) and f.get("severity") in ("blocker", "major")]
     out += [f"Validator: {b}" for b in (val or {}).get("blocking", [])]
-    out += [f"Security Audit {f.get('id')} [{f.get('severity')}] {f.get('cwe', '')} {f.get('file')}:{f.get('line')} "
+    out += [f"Security Audit {f.get('id')} [{f.get('severity')}] {(str(f['cwe']) + ' ') if f.get('cwe') else ''}{_where(f)}"
             f"{f.get('comment')}" for f in (sec or {}).get("findings", []) if f.get("severity") in ("critical", "high")]
     return out
 
@@ -583,9 +608,18 @@ def _pr_body(ch, by: str, evidence: dict, head: str) -> str:
     lines.append("### Requirements")
     lines += [f"- {_md(r['id'], 40)}: {verdicts.get(r['id'], 'not validated')}; code: {_md(', '.join(r.get('code', [])) or '-')}; "
               f"tests: {_md(', '.join(r.get('tests', [])) or '-')}" for r in rows]
+    human = [r for r in ch["cis"]["requirements"] if r.get("verify") == "human"]
+    if human:
+        lines += ["", "### Verify by hand before merging",
+                  "The agents work offline, so these need a person (live system, real account or a look by eye):"]
+        lines += [f"- [ ] {_md(r['id'], 40)}: {_md(r['text'], 300)}" + (f" How: {_md(r['how'], 400)}" if r.get("how") else "")
+                  for r in human]
     lines += ["", "### Checks and reviews (last round)"]
     lines += ([f"- Check {_md(c['name'], 80)}: {'pass' if c['ok'] else 'FAIL'}" for c in chk["results"]] if chk else
               ["- The checks did not run in this round"])
+    live = latest(cid, "live", rnd)
+    lines += [f"- Live run {_md(r['cmd'], 160)}: exit {r['code']}" + (f", recorded {_md(', '.join(r['files']), 300)}" if r["files"] else "")
+              for r in (live or {}).get("results", [])]
     n = lambda rep, sev: sum(1 for f in (rep or {}).get("findings", []) if f.get("severity") in sev)  # noqa: E731
     lines += [f"- Code Review: {_md((rev or {}).get('verdict', 'no report'), 40)}, {n(rev, ('blocker', 'major'))} blocking finding(s)",
               "- Requirements Validator: " + (f"{len(val.get('blocking', []))} blocking item(s)" if val else "no report"),
@@ -689,7 +723,8 @@ def retry(cid: str):
     if status == "building":
         log(cid, human(), "human_feedback", {"round": rnd, "comment": f"Retried after: {ch['note']}"})
         rnd += 1
-        plan = dict(plan, round_limit=rnd + config.MAX_REVIEW_ROUNDS)
+        plan = {k: v for k, v in plan.items() if k != "round_base"}  # a fresh set of rounds, extensions included
+        plan["round_limit"] = rnd + config.MAX_REVIEW_ROUNDS
     # A budget with room left was set by a human (set_budget): keep it. Used up: grant the risk class's budget again.
     budget = ch["budget"] if ch["budget"] > ch["spent"] else ch["spent"] + policy.risk_profile(ch["risk"] or "low")["budget_usd"]
     update(cid, round=rnd, plan=plan, killed=0, paused=0, budget=budget)
@@ -730,6 +765,66 @@ def set_budget_control(cid: str, on: bool, comment: str = ""):
     audit.record(human(), "change.budget_control", cid, on=on, budget=round(ch["budget"], 2), spent=round(ch["spent"], 2),
                  comment=comment.strip()[:500])
     update(cid, budget_off=0 if on else 1)
+
+
+MAX_LIVE_RUNS = 5
+
+
+@_serial
+def set_live_lane(cid: str, on: bool, runs: str = "", comment: str = ""):
+    """A human switches the live-test lane on for one change, with the runs to make: one per line, each the arguments
+    appended to the cell's live_command (for example "-run-roundtrip organization_repository_setting"). They run after
+    every commit, with network to the cell's live_hosts only and the cell's live secrets. Agents never choose them."""
+    ch = get(cid)
+    if not ch or ch["status"] in ("merged", "rejected"):
+        raise GateError("This change is closed")
+    cell = cells.get(ch["cell"])
+    if on and not cell.get("live_command"):
+        raise GateError(f"Cell {ch['cell']} has no live_command, so it has no live-test lane")
+    parsed = [line.split() for line in runs.splitlines() if line.strip()] if on else []
+    if on and not parsed:
+        raise GateError("Write at least one live run (the arguments for the cell's live command)")
+    if len(parsed) > MAX_LIVE_RUNS or any(len(a) > 12 for a in parsed):
+        raise GateError(f"At most {MAX_LIVE_RUNS} runs of at most 12 arguments each")
+    bad = [x for a in parsed for x in a if not workspace.LIVE_ARG.fullmatch(x)]
+    if bad:
+        raise GateError(f"Not allowed in a live run: {bad[0][:40]!r} (letters, digits and . / : = @ + , - _ only)")
+    audit.record(human(), "change.live_lane", cid, on=on, runs=parsed, comment=comment.strip()[:500],
+                 command=cell.get("live_command", []), hosts=cell.get("live_hosts", ["api.github.com"]))
+    update(cid, live_lane=1 if on else 0, live_runs=parsed)
+
+
+@_serial
+def set_human_checks(cid: str, ids: list[str], comment: str):
+    """An amendment to the signed CIS, by a human, at a stop (escalation or G3): these requirements need a live system
+    or a person, so a person checks them before merge and the agents stop blocking on them. Re-hashed and audited as a
+    gate decision, like the signature itself."""
+    ch = get(cid)
+    if not ch or ch["status"] not in ("escalated", "await_g3"):
+        raise GateError("Requirements can be moved to human checks only while the change waits for you")
+    if not comment.strip():
+        raise GateError("Say why these need a person: it is recorded with the CIS")
+    known = {r["id"] for r in ch["cis"]["requirements"]}
+    ids = [i for i in ids if i in known]
+    reqs = [dict(r, verify="human" if r["id"] in ids or r.get("verify") == "human" else "agent") for r in ch["cis"]["requirements"]]
+    cis = dict(ch["cis"], requirements=reqs)
+    cis_hash = hashlib.sha256(db.dumps(cis).encode()).hexdigest()
+    _gate(cid, "CIS", "amended", comment, {"human_checks": ids, "cis_sha256": cis_hash, "previous": ch["cis_hash"]})
+    update(cid, cis=cis, cis_hash=cis_hash)
+
+
+def defer_to_human(cid: str, notes: dict[str, str]):
+    """The orchestrator's amendment to the signed CIS: these must requirements were unverifiable by the offline agents
+    two rounds in a row, so a person checks them on the PR instead of the loop retrying forever. Nothing is dropped:
+    they stay in the CIS, show as human checks at G3 and on the PR, and the amendment is a recorded gate decision."""
+    ch = get(cid)
+    reqs = [dict(r, verify="human", how=r.get("how") or f"Agents could not verify this offline: {notes[r['id']][:300]}")
+            if r["id"] in notes else r for r in ch["cis"]["requirements"]]
+    cis = dict(ch["cis"], requirements=reqs)
+    cis_hash = hashlib.sha256(db.dumps(cis).encode()).hexdigest()
+    _gate(cid, "CIS", "deferred", "Unverifiable offline two rounds in a row: moved to the PR's human checklist",
+          {"human_checks": sorted(notes), "cis_sha256": cis_hash, "previous": ch["cis_hash"]}, who="orchestrator")
+    update(cid, cis=cis, cis_hash=cis_hash)
 
 
 def _rag():

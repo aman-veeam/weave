@@ -171,8 +171,11 @@ def _execute(run: Run, tool: str, args: dict, wt) -> str:
             p = policy.clean_path(args["path"]) if args.get("path") else None
             if args.get("path") and (not p or p.startswith("-")):
                 return "(path must be a test file or folder inside the repository)"
-            extra = ["--", p] if p else []
-            r = workspace.run_in_cell(cell, wt, cell["test_command"], extra)
+            cmd, extra = cell["test_command"], (["--", p] if p else [])
+            if p and cell.get("test_path_command"):  # e.g. go test -C {dir} ./...: the cell says how to test one folder
+                d = p if (wt / p).is_dir() else (str(Path(p).parent).replace("\\", "/") or ".")
+                cmd, extra = [a.replace("{dir}", d) for a in cell["test_path_command"]], []
+            r = workspace.run_in_cell(cell, wt, cmd, extra, cache=ch["id"])
             return f"exit code {r['code']}\n{r['output']}"
     except KeyError as e:
         return f"(missing argument {e})"
@@ -257,11 +260,14 @@ DEV_SCHEMA = """{"summary": str, "requirements": {"R1": "how it is addressed, fi
 
 TEST = """{header}
 Role: Test agent. Write tests that encode each acceptance criterion (Given/When/Then) of the CIS.
-- One or more tests per acceptance criterion. Name them test_r<N>_<what> and put the requirement id in the docstring.
+- One or more tests per acceptance criterion. Put the requirement id (R4) in the test's name or in a comment
+  right above it (Go: // R4: ...; Python: test_r4_<what> with the id in the docstring): that is how the
+  traceability matrix finds it, and a requirement no test names blocks the change.
 - Code against the committed interface contracts (read_decisions). The Development agent is implementing the
   change at the same time, so new behaviour may not exist yet; tests must still be correct and import cleanly.
 - Keep existing tests passing. Tests must be deterministic: no network, no sleeps, no real clusters.
-- If you can run tests, run them; failures caused only by not-yet-implemented code are expected, note them."""
+- Run your tests (run_tests with the test's folder); failures caused only by not-yet-implemented code are
+  expected, note them. Fix any test that does not compile."""
 
 TEST_SCHEMA = """{"summary": str, "tests": [{"name": str, "file": str, "requirement": "R1", "criterion": str}],
  "expected_failures": [str], "notes": [str]}"""
@@ -285,7 +291,8 @@ what the signed CIS says, all of it and nothing more?
 For every requirement decide met | partial | not_met | unverifiable, citing evidence (file:line, test names, test
 results). Use the traceability matrix and check results you are given, and read the code to confirm. A test that
 does not really encode its Given/When/Then is not evidence. Flag changes outside the CIS scope and any broken
-constraint (for example a public API signature change when the CIS forbids it)."""
+constraint (for example a public API signature change when the CIS forbids it). scope_creep and
+constraint_violations list only real problems, one per entry; leave them empty ([]) when there are none."""
 
 VALIDATE_SCHEMA = """{"summary": str, "requirements": [{"id": "R1", "verdict": "met|partial|not_met|unverifiable",
  "evidence": [str], "note": str}], "scope_creep": [str], "constraint_violations": [str]}"""

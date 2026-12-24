@@ -34,7 +34,8 @@ package = false
 link-mode = "copy"  # nltk's pathsec refuses hardlinked data files (st_nlink > 1), which uv's default mode creates
 
 [tool.pytest.ini_options]
-markers = ["models: loads the real Qwen models (slow on CPU); deselect with -m 'not models'"]
+markers = ["models: loads the real Qwen models (slow on CPU); deselect with -m 'not models'",
+           "policy_lanes: uses policy.toml's fast lanes as they are (other tests keep the plan gate, G2, above low risk)"]
 
 # CPU-only PyTorch (decided 2026-12-09): explicit index so torch can never resolve to the multi-GB CUDA build.
 [[tool.uv.index]]

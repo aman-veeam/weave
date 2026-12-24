@@ -28,7 +28,7 @@ def test_demo_backend_reaches_g3_through_review_loop(sandboxed, monkeypatch, cap
         ran = [r for r in checks["results"] if r["name"].startswith("[")]  # the cell's commands, not the scans
         assert ran and all(r["name"].startswith("[k8s]") for r in ran), checks["results"]
     denied = [e for e in audit.events(cid) if e["kind"] == "policy.deny"]
-    assert any(e["data"]["args"].get("path") == "tests/sneaky.py" for e in denied)
+    assert any(e["data"].get("args", {}).get("path") == "tests/sneaky.py" for e in denied)  # a context deny has no args
     assert ch["spent"] == 0  # the demo model is free
     assert {r["agent"] for r in db.rows("SELECT agent FROM runs WHERE change_id=?", (cid,))} == \
         {"planner", "development", "test", "review", "security", "validator"}

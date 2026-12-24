@@ -72,7 +72,8 @@ def cis(raw: dict) -> dict:
             rid = f"R{n}"
         seen.add(rid)
         reqs.append({"id": rid, "text": _s(r["text"]), "must": r.get("must", True) is not False,
-                     "source": _strs(r.get("source"), 20)})
+                     "source": _strs(r.get("source"), 20), "verify": "human" if r.get("verify") == "human" else "agent",
+                     "how": _s(r.get("how"), 600) if r.get("verify") == "human" else ""})
     acc = []
     for a in (raw.get("acceptance") if isinstance(raw.get("acceptance"), list) else [])[:MAX_ITEMS]:
         if isinstance(a, dict) and (_s(a.get("then")) or _s(a.get("when"))):

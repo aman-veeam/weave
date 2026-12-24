@@ -19,6 +19,33 @@ from weave import demo  # noqa: E402
 from weave.cell import cells, workspace  # noqa: E402
 
 
+MADE: list[str] = []  # changes a test inserted straight into the database (test_graph._change)
+
+
+@pytest.fixture(autouse=True)
+def close_made_changes():
+    """A row left in a running status would be picked up by a later test's resume_all and run for real, against
+    whatever worktree path the row names. Close every such row when its test ends."""
+    yield
+    if MADE:
+        from weave import db
+        for cid in MADE:
+            db.run("UPDATE changes SET status='rejected' WHERE id=? AND status IN "
+                   "('intake','planning','building','checking','reviewing')", (cid,))
+        MADE.clear()
+
+
+@pytest.fixture(autouse=True)
+def plan_gate_lane(request, monkeypatch):
+    """The gate-flow tests walk the separate plan approval (G2). policy.toml keeps it for critical risk only, so here
+    every class but low keeps it, as before. A test marked policy_lanes sees policy.toml as it is."""
+    if request.node.get_closest_marker("policy_lanes"):
+        return
+    from weave.control import policy
+    real = policy.risk_profile
+    monkeypatch.setattr(policy, "risk_profile", lambda risk: {**real(risk), "fast_lane": risk == "low" and real(risk).get("fast_lane", False)})
+
+
 @pytest.fixture(scope="session")
 def cell():
     demo.init(force=True)

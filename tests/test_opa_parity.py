@@ -97,7 +97,7 @@ def test_autonomy_ceilings(opa_up, cell):
              for a in AGENTS for t in LEVEL_TOOLS for c in range(5) for m in range(5)]
     bad, _ = diffs(cases)
     assert not bad, bad[:5]
-    assert policy._check_python("test", "run_tests", {}, {"id": "x", "ceiling": 2}, cell).rule == "autonomy.ceiling"  # not all allows
+    assert policy._check_python("test", "run_tests", {}, {"id": "x", "ceiling": 1}, cell).rule == "autonomy.ceiling"  # not all allows
 
 
 def test_missing_ceiling_inputs_default_to_zero(opa_up, cell):

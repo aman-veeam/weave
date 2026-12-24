@@ -78,3 +78,60 @@ def test_an_unfinished_clone_is_not_complete(tmp_path):
     workspace.git(repo, "remote", "set-url", "--push", "origin", demo.NO_PUSH)
     assert demo._clone_complete(cell)
     assert not demo._clone_complete({"repo": tmp_path / "missing", "base_branch": "main"})
+
+
+def _record_docker(monkeypatch, volume_exists=True):
+    calls = []
+
+    def fake(argv, capture_output, timeout):
+        calls.append(argv)
+        code = 1 if argv[:3] == ["docker", "volume", "inspect"] and not volume_exists else 0
+        return subprocess.CompletedProcess(argv, code, b"", b"")
+    monkeypatch.setattr(workspace.subprocess, "run", fake)
+    return calls
+
+
+def test_compile_checks_share_the_cell_go_cache(tmp_path, monkeypatch):
+    calls = _record_docker(monkeypatch)
+    cell = {"id": "Go_Cell", "sandbox_image": "img", "go_build_cache": True}
+    workspace._run_docker(cell, tmp_path, ["go", "vet", "./..."], (), cache="cell")
+    chown, run = calls
+    assert "chown 10001 /c" in chown and chown[chown.index("--network") + 1] == "none"
+    assert "type=volume,src=weave-gocache-go-cell,dst=/gocache" in run and "GOCACHE=/gocache" in run
+    assert "--read-only" in run and "--cap-drop" in run
+
+
+def test_code_runs_get_the_change_own_cache_copied_once_from_the_cell(tmp_path, monkeypatch):
+    calls = _record_docker(monkeypatch, volume_exists=False)
+    cell = {"id": "go", "sandbox_image": "img", "go_build_cache": True}
+    workspace._run_docker(cell, tmp_path, ["go", "test", "./..."], (), cache="261224-abc123")
+    inspect, seed, run = calls
+    assert inspect[-1] == "weave-gocache-go--261224-abc123"
+    assert "type=volume,src=weave-gocache-go,dst=/src,readonly" in seed and "type=volume,src=weave-gocache-go--261224-abc123,dst=/c" in seed
+    assert "type=volume,src=weave-gocache-go--261224-abc123,dst=/gocache" in run
+    assert not any(a == "type=volume,src=weave-gocache-go,dst=/gocache" for a in run)  # never the shared cache
+
+
+def test_no_cache_without_the_cell_setting_or_a_cache_key(tmp_path, monkeypatch):
+    calls = _record_docker(monkeypatch)
+    workspace._run_docker({"id": "py", "sandbox_image": "img"}, tmp_path, ["pytest"], (), cache="cell")
+    workspace._run_docker({"id": "go", "sandbox_image": "img", "go_build_cache": True}, tmp_path, ["go", "test"], ())
+    assert len(calls) == 2 and not any("gocache" in a for c in calls for a in c)
+
+
+def test_a_timed_out_check_escalates_instead_of_a_new_round(monkeypatch):
+    from weave.graph import change_graph as cg
+    ch = {"id": "c1", "cell": "x", "worktree": "/w", "round": 0, "plan": {"base_sha": "b"}}
+    cell = {"checks": [["go", "vet", "./..."]], "scope": {"development": ["**"]}}
+    status = []
+    monkeypatch.setattr(cg, "_load", lambda state: ch)
+    monkeypatch.setattr(cg.cells, "get", lambda cid: cell)
+    monkeypatch.setattr(cg.workspace, "run_in_cell", lambda c, wt, cmd, cache="": {
+        "cmd": "[docker] go vet ./...", "code": -1, "output": "timed out after 1800s (container killed)"})
+    monkeypatch.setattr(cg.workspace, "diff", lambda wt, base: "")
+    monkeypatch.setattr(cg.workspace, "changed_files", lambda wt, base: ["a.go"])
+    monkeypatch.setattr(cg.o, "log", lambda *a: None)
+    monkeypatch.setattr(cg.o, "set_status", lambda cid, s, note: status.append((s, note)))
+    monkeypatch.setattr(cg.audit, "record", lambda *a, **k: None)
+    assert cg.check_node({}).goto == "escalate"
+    assert status[0][0] == "escalated" and "not a code failure" in status[0][1]

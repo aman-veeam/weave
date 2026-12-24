@@ -36,13 +36,13 @@ NODES = {
 }
 ORDER = ["start", "intake", "fast_plan", "gate_g1", "plan", "gate_g2", "prepare_round", "dev", "test", "commit",
          "check", "review", "security", "validate", "judge", "gate_g3", "end"]
-GROUPS = (("dev", "test"), ("review", "security", "validate"))  # parallel branches
+GROUPS = (("review", "security", "validate"),)  # parallel branches
 
 # (from, to, paths, label): the last path carries the arrowhead
 EDGES = [
     ("start", "intake", ["M50 110 H94"], None),
-    ("intake", "gate_g1", ["M222 110 H374"], (298, 102, "standard risk", "middle")),
-    ("intake", "fast_plan", ["M160 133 V190 H234"], (168, 168, "low risk", "start")),
+    ("intake", "gate_g1", ["M222 110 H374"], (298, 102, "critical risk", "middle")),
+    ("intake", "fast_plan", ["M160 133 V190 H234"], (168, 168, "fast lane", "start")),
     ("fast_plan", "gate_g1", ["M362 190 H440 V137"], None),
     ("gate_g1", "plan", ["M502 110 H554"], (528, 102, "approve", "middle")),
     ("plan", "gate_g2", ["M682 110 H734"], None),
@@ -52,8 +52,7 @@ EDGES = [
      (685, 16, "approve G1 and G2 together (fast lane)", "middle")),
     ("gate_g2", "prepare_round", ["M800 133 V228", "M800 228 H80 V295"], (808, 186, "approve", "start")),
     ("prepare_round", "dev", ["M142 330 H162 V285 H181"], None),
-    ("prepare_round", "test", ["M162 330 V375 H181"], None),
-    ("dev", "commit", ["M307 285 H328 V330 H346"], None),
+    ("dev", "test", ["M245 308 V352"], None),
     ("test", "commit", ["M307 375 H328 V330 H346"], None),
     ("commit", "check", ["M472 330 H501"], None),
     ("check", "review", ["M627 330 H647 V265 H666"], (657, 252, "all pass", "end")),
@@ -79,20 +78,20 @@ LOOP_EDGES = {("gate_g1", "intake"), ("gate_g2", "plan"), ("check", "next_round"
               ("next_round", "prepare_round"), ("gate_g3", "prepare_round"), ("escalate", "prepare_round"),
               ("next_round", "escalate")}
 
-STATUS_NODES = {"intake": ["intake"], "planning": ["plan"], "building": ["dev", "test"], "checking": ["check"],
+STATUS_NODES = {"intake": ["intake"], "planning": ["plan"], "building": ["dev"], "checking": ["check"],
                 "reviewing": ["review", "security", "validate"], "await_g1": ["gate_g1"], "await_g2": ["gate_g2"],
                 "await_g3": ["gate_g3"], "escalated": ["escalate"], "merged": ["end"], "approved": ["end"], "pr_open": ["end"]}
 AGENT_NODE = {"development": "dev", "test": "test", "review": "review", "validator": "validate", "security": "security"}
 
 DOING = {
     "intake": "Spec Analyst reads the spec and drafts the Change Intent Spec, with risk, autonomy ceiling and budget.",
-    "fast_plan": "Low risk: the Planner drafts the plan now, so you can approve the spec and the plan together.",
+    "fast_plan": "Fast lane (every risk but critical): the Planner drafts the plan now, so you approve the spec and the plan together.",
     "gate_g1": "Waiting for you to sign the Change Intent Spec. Nothing is built before you do.",
     "plan": "The Planner splits the spec into tasks for Development and Test, with interface contracts.",
     "gate_g2": "Waiting for you to approve the plan.",
     "prepare_round": "Creating the worktree and committing the plan's interface contracts.",
     "dev": "Development writes the code, inside its write scope.",
-    "test": "Test writes acceptance tests against the same contracts.",
+    "test": "Test writes and runs acceptance tests against the code Development just wrote.",
     "commit": "Committing this round's work to the change's branch.",
     "check": "Running the deterministic checks: tests, secret scan, write scope, dependency files.",
     "review": "Code Review reads the diff and reports findings.",
@@ -100,8 +99,8 @@ DOING = {
     "validate": "The Validator checks every requirement against code, tests and the traceability matrix.",
     "judge": "Counting blocking findings and unmet requirements.",
     "gate_g3": "Waiting for you to approve the pull request.",
-    "next_round": "Starting another build round with the feedback.",
-    "escalate": "The agents stopped. You decide: approve and merge anyway, request changes, retry or reject.",
+    "next_round": "Starting another build round with the feedback, on its own. At the limit it goes on while each round improves.",
+    "escalate": "The loop is stuck (no better than the round before). You decide: send feedback, retry, approve anyway or reject.",
     "end": "Done.",
 }
 
@@ -112,15 +111,15 @@ def _then(node: str, ch: dict, fast: bool) -> list[tuple[str, str]]:
     rnd = f"round {ch['round'] + 2}" + (f" of {limit}" if limit else "")
     return {
         "start": [("always", "intake")],
-        "intake": [("low risk", "fast_plan"), ("otherwise, wait for your signature", "gate_g1")],
+        "intake": [("fast lane", "fast_plan"), ("critical risk: wait for your signature", "gate_g1")],
         "fast_plan": [("then, wait for your approval", "gate_g1")],
         "gate_g1": ([("you approve the spec and the plan", "prepare_round")] if fast else
                     [("you sign the spec", "plan")]) + [("you answer the open questions", "intake")],
         "plan": [("then, wait for your approval", "gate_g2")],
         "gate_g2": [("you approve the plan", "prepare_round"), ("you send it back with feedback", "plan")],
-        "prepare_round": [("then, in parallel", "dev"), ("and", "test")],
-        "dev": [("when Test has finished too", "commit")],
-        "test": [("when Development has finished too", "commit")],
+        "prepare_round": [("then", "dev")],
+        "dev": [("then", "test")],
+        "test": [("then", "commit")],
         "commit": [("then", "check")],
         "check": [("all checks pass, in parallel", "review"), ("and", "security"), ("and", "validate"),
                   (f"a check fails: {rnd}, or escalate at the limit", "next_round")],
@@ -129,7 +128,7 @@ def _then(node: str, ch: dict, fast: bool) -> list[tuple[str, str]]:
         "validate": [("when Code Review and Security Audit have finished too", "judge")],
         "judge": [("no blockers, wait for your approval", "gate_g3"),
                   (f"blockers: {rnd}, or escalate at the limit", "next_round")],
-        "next_round": [("rounds left", "prepare_round"), ("round limit reached", "escalate")],
+        "next_round": [("rounds left, or still improving", "prepare_round"), ("stuck at the limit", "escalate")],
         "gate_g3": [("you approve: merge into main", "end"), ("you request changes", "prepare_round")],
         "escalate": [("you approve anyway: merge into main", "end"),
                      ("you request changes or retry", "prepare_round")],

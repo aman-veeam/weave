@@ -1,4 +1,5 @@
 """Git worktrees and file access for agents. Every path goes through _resolve so nothing escapes the worktree."""
+import hashlib
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -186,7 +188,148 @@ def sandbox_limits(cell: dict) -> dict:
     return lim
 
 
-def _run_docker(cell: dict, wt: Path, cmd: list[str], extra) -> dict:
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9-]", "-", s.lower())
+
+
+_cache_lock = threading.Lock()
+
+
+def go_cache_volume(cell: dict, cache: str) -> str:
+    shared = f"weave-gocache-{_slug(cell.get('id', 'cell'))}"
+    return shared if cache == "cell" else f"{shared}--{_slug(cache)}"
+
+
+def _go_cache(cell: dict, image: str, cache: str) -> list[str]:
+    """Docker args for a persistent Go build cache (cells with go_build_cache = true). cache="cell": the cell's shared
+    cache, only for compile-only checks (go build/vet never run repo code). Any other value is a change id: that
+    change's own cache, copied once from the cell's, for runs that execute agent code (tests), so a bad entry an
+    agent plants can never reach another change. Empty: no persistent cache (a throwaway one in /tmp)."""
+    if not cache or not cell.get("go_build_cache"):
+        return []
+    shared, vol = go_cache_volume(cell, "cell"), go_cache_volume(cell, cache)
+    root = ["docker", "run", "--rm", "--network", "none", "-u", "0", "--entrypoint", "sh"]
+    with _cache_lock:  # a new volume belongs to root: hand it to the sandbox user (uid 10001) before first use
+        if vol == shared:
+            subprocess.run([*root, "--mount", f"type=volume,src={vol},dst=/c", image, "-c", "chown 10001 /c"],
+                           capture_output=True, timeout=120)
+        elif subprocess.run(["docker", "volume", "inspect", vol], capture_output=True, timeout=60).returncode:
+            subprocess.run([*root, "--mount", f"type=volume,src={shared},dst=/src,readonly",
+                            "--mount", f"type=volume,src={vol},dst=/c", image, "-c",
+                            "cp -a /src/. /c/ 2>/dev/null; chown -R 10001 /c"], capture_output=True, timeout=900)
+    return ["--mount", f"type=volume,src={vol},dst=/gocache", "-e", "GOCACHE=/gocache"]
+
+
+def drop_go_cache(cell: dict, change_id: str):
+    """A closed change's own build cache is no longer needed."""
+    if cell.get("go_build_cache") and cell.get("sandbox", "docker") == "docker":
+        subprocess.run(["docker", "volume", "rm", "-f", go_cache_volume(cell, change_id)], capture_output=True, timeout=60)
+
+
+# ---- live-test lane: opt-in per change, runs a human wrote, network only through an allowlist proxy -----------------
+
+LIVE_PROXY_IMAGE = "python:3.12-slim"
+LIVE_ARG = re.compile(r"[\w./:=@+,-]{1,120}")
+
+
+def live_secrets(cell: dict) -> Path:
+    """Per cell: an 'env' file (KEY=VALUE lines) plus any key files it points to under /secrets."""
+    return config.DATA / "secrets" / "live" / cell["id"]
+
+
+def _env_file(path: Path) -> dict:
+    out = {}
+    for line in path.read_text("utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _live_network(cell: dict) -> tuple[str, str]:
+    """The cell's internal Docker network (no route out) and its egress proxy, the only member that can reach the
+    internet, allowing CONNECT to the cell's live_hosts only. Started on first use, reused after."""
+    hosts = sorted({h.lower() for h in cell.get("live_hosts", ["api.github.com"]) if re.fullmatch(r"[A-Za-z0-9.-]{1,200}", h)})
+    tag = hashlib.sha256(" ".join(hosts).encode()).hexdigest()[:8]
+    net, proxy = f"weave-live-{_slug(cell['id'])}", f"weave-live-proxy-{_slug(cell['id'])}-{tag}"
+    run = lambda *a, **k: subprocess.run(list(a), capture_output=True, timeout=120, **k)  # noqa: E731
+    with _cache_lock:
+        if run("docker", "network", "inspect", net).returncode:
+            run("docker", "network", "create", "--internal", net, check=True)
+        if run("docker", "inspect", "-f", "{{.State.Running}}", proxy).stdout.strip() != b"true":
+            run("docker", "rm", "-f", proxy)
+            script = config.ROOT / "sandbox" / "live_proxy.py"
+            run("docker", "run", "-d", "--name", proxy, "--network", "bridge", "-u", "65534", "--read-only",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "64",
+                "--mount", f"type=bind,src={script},dst=/proxy.py,readonly", LIVE_PROXY_IMAGE, "python", "/proxy.py", *hosts,
+                check=True)
+            run("docker", "network", "connect", net, proxy, check=True)
+    return net, proxy
+
+
+def run_live(cell: dict, wt: Path, args: list[str], change_id: str) -> dict:
+    """One live run of the cell's live_command plus a human's args (the live-test lane). Like a check, it runs on a
+    snapshot in a throwaway container with the same limits, but on the cell's internal network, whose only way out is
+    the allowlist proxy, with the cell's live secrets (read-only, this container only). Files the run writes that match
+    the cell's live_outputs (recorded fixtures) are copied back into the worktree. Secret values are scrubbed from the
+    output before anyone, model or human, sees it."""
+    base = list(cell.get("live_command") or [])
+    label = "[live] " + " ".join(base + args)
+    fail = lambda why: {"cmd": label, "code": -1, "output": why, "files": []}  # noqa: E731
+    if not base:
+        return fail("this cell has no live_command")
+    if cell.get("sandbox", "docker") != "docker":
+        return fail("the live-test lane runs only with the Docker sandbox")
+    if not all(LIVE_ARG.fullmatch(a) for a in args):
+        return fail("each live argument must be 1-120 letters, digits or . / : = @ + , - _")
+    env_file = live_secrets(cell) / "env"
+    if not env_file.is_file():
+        return fail(f"live lane not set up for {cell['id']}: create {env_file} with KEY=VALUE lines (key files go next to it)")
+    secrets = [v for v in _env_file(env_file).values() if len(v) >= 6]
+    try:
+        net, proxy = _live_network(cell)
+    except (subprocess.SubprocessError, OSError) as ex:
+        return fail(f"could not start the live network or proxy: {ex}")
+    lim, image = sandbox_limits(cell), cell.get("sandbox_image", "weave-sandbox:py312")
+    name, purl = f"weave-live-{uuid.uuid4().hex[:12]}", f"http://{proxy}:3128"
+    snap = snapshot(wt)
+    try:
+        envs = [x for k, v in {**(cell.get("env") or {}), **(cell.get("live_env") or {})}.items() for x in ("-e", f"{k}={v}")]
+        docker = ["docker", "run", "--rm", "--name", name, "--network", net, "--read-only",
+                  "--tmpfs", f"/tmp:rw,{'exec,' if lim['tmp_exec'] else ''}size={lim['tmp']}", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges", "--pids-limit", str(lim["pids"]), "--memory", lim["memory"],
+                  "--cpus", lim["cpus"], "-e", "HOME=/tmp", "-e", f"HTTPS_PROXY={purl}", "-e", f"HTTP_PROXY={purl}",
+                  "-e", "NO_PROXY=", *envs, *_go_cache(cell, image, change_id), "--env-file", str(env_file),
+                  "--mount", f"type=bind,src={live_secrets(cell).resolve()},dst=/secrets,readonly",
+                  "--mount", f"type=bind,src={snap.resolve()},dst=/work", "-w", "/work", image, *base, *args]
+        timeout = int(cell.get("live_timeout_s", 1800))
+        try:
+            r = subprocess.run(docker, capture_output=True, timeout=timeout)
+            out, code = (r.stdout + r.stderr).decode("utf-8", "replace"), r.returncode
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "kill", name], capture_output=True, timeout=30)
+            out, code = f"timed out after {timeout}s (container killed)", -1
+        for v in secrets:
+            out = out.replace(v, "[redacted]")
+        files = []
+        for pattern in cell.get("live_outputs", []):
+            if ".." in pattern or pattern.startswith("/"):
+                continue
+            for f in sorted(snap.glob(pattern)):
+                rel = f.relative_to(snap).as_posix()
+                if f.is_file() and not f.is_symlink() and not hidden(rel):
+                    dst = wt / rel
+                    if not dst.is_file() or dst.read_bytes() != f.read_bytes():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(f, dst)
+                        files.append(rel)
+        return {"cmd": label, "code": code, "output": out[-6000:], "files": files}
+    finally:
+        shutil.rmtree(snap, ignore_errors=True)
+
+
+def _run_docker(cell: dict, wt: Path, cmd: list[str], extra, cache: str = "") -> dict:
     """Run agent-written code in a throwaway container: no network, read-only root and worktree, no capabilities,
     unprivileged user, CPU/memory/process limits. Only this change's worktree is visible; WEAVE's database, other
     repos and the user's home are not. Fails closed: no Docker means the check fails, never a local fallback."""
@@ -194,12 +337,14 @@ def _run_docker(cell: dict, wt: Path, cmd: list[str], extra) -> dict:
     lim = sandbox_limits(cell)
     argv = [a.replace("{python}", "python") for a in cmd] + list(extra)
     envs = [x for k, v in (cell.get("env") or {}).items() for x in ("-e", f"{k}={v}")]
+    image = cell.get("sandbox_image", "weave-sandbox:py312")
+    envs += _go_cache(cell, image, cache)
     docker = ["docker", "run", "--rm", "--name", name, "--network", "none", "--read-only",
               "--tmpfs", f"/tmp:rw,{'exec,' if lim['tmp_exec'] else ''}size={lim['tmp']}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
               "--pids-limit", str(lim["pids"]), "--memory", lim["memory"], "--cpus", lim["cpus"],
               "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/tmp", *envs,
               "--mount", f"type=bind,src={wt.resolve()},dst=/work,readonly", "-w", "/work",
-              cell.get("sandbox_image", "weave-sandbox:py312"), *argv]
+              image, *argv]
     label = "[docker] " + " ".join(cmd + list(extra))
     try:
         r = subprocess.run(docker, capture_output=True, timeout=lim["timeout_s"])
@@ -331,10 +476,11 @@ def _run_k8s(cell: dict, snap: Path, cmd: list[str], extra) -> dict:
                 pass  # activeDeadlineSeconds still ends it
 
 
-def run_in_cell(cell: dict, wt: Path, cmd: list[str], extra=()) -> dict:
+def run_in_cell(cell: dict, wt: Path, cmd: list[str], extra=(), cache: str = "") -> dict:
     """Every check and test run goes through here, so the cell's sandbox setting cannot be bypassed. It runs on a
     clean snapshot, never the live worktree. A cell without an explicit sandbox setting gets Docker (fail closed).
-    sandbox = "docker" (a throwaway container), "k8s" (a throwaway pod, for WEAVE running in a cluster) or "local"."""
+    sandbox = "docker" (a throwaway container), "k8s" (a throwaway pod, for WEAVE running in a cluster) or "local".
+    cache: see _go_cache ("cell" for compile-only commands, the change id for anything that runs the code)."""
     snap = snapshot(wt)
     try:
         mode = cell.get("sandbox", "docker")
@@ -342,12 +488,17 @@ def run_in_cell(cell: dict, wt: Path, cmd: list[str], extra=()) -> dict:
             return run_command(snap, cmd, extra, cell.get("env"), sandbox_limits(cell)["timeout_s"])
         if mode == "k8s":
             return _run_k8s(cell, snap, cmd, extra)
-        return _run_docker(cell, snap, cmd, extra)
+        return _run_docker(cell, snap, cmd, extra, cache)
     finally:
         shutil.rmtree(snap, ignore_errors=True)
 
 
 def commit(wt: Path, message: str) -> str | None:
+    # `add -A` takes the whole repository the folder sits in: a folder inside another checkout (a relative or stale
+    # worktree path) would commit that checkout. Only the top of a worktree of its own is committed.
+    top = git(wt, "rev-parse", "--show-toplevel").strip()
+    if os.path.normcase(str(Path(top).resolve())) != os.path.normcase(str(Path(wt).resolve())):
+        raise WorkspaceError(f"{wt} is not the top of its own git worktree (that is {top}): refusing to commit")
     git(wt, "add", "-A")
     if not git(wt, "status", "--porcelain").strip():
         return None
